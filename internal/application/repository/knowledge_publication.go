@@ -144,8 +144,19 @@ func (r *knowledgeRepository) BeginReparse(
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		spans := knowledgeSpanRepository{db: tx}
+		if retry, ok := ctx.Value(gitReparseKey{}).(gitReparse); ok {
+			if overrides != nil {
+				return types.ErrGitClaimInvalid
+			}
+			if err := retry.begin(ctx, tx, k); err != nil {
+				return err
+			}
+		}
 		if err := spans.CreateRoot(ctx, root, k); err != nil {
 			return err
+		}
+		if retry, ok := ctx.Value(gitReparseKey{}).(gitReparse); ok && root.Attempt != retry.row.Attempt+1 {
+			return types.ErrGitClaimInvalid
 		}
 		if err := retireWikiIngest(ctx, tx, k); err != nil {
 			return err
@@ -232,9 +243,14 @@ func (r *knowledgeRepository) FailExhaustedParse(
 // FailPendingParse does not downgrade a delivery that actually reached a worker.
 func (r *knowledgeRepository) FailPendingParse(ctx context.Context, k *types.Knowledge, attempt int) error {
 	return r.withParseOwner(ctx, k, attempt, func(tx *gorm.DB, current *types.Knowledge) error {
-		return tx.Model(current).Where("parse_status = ?", types.ParseStatusPending).Updates(map[string]any{
+		result := tx.Model(current).Where("parse_status = ?", types.ParseStatusPending).Updates(map[string]any{
 			"parse_status": types.ParseStatusFailed, "error_message": common.CleanInvalidUTF8(k.ErrorMessage),
-		}).Error
+		})
+		if result.Error != nil || result.RowsAffected != 1 || current.Channel != types.ConnectorTypeGitRepo || attempt <= 0 {
+			return result.Error
+		}
+		now := time.Now().UTC()
+		return gitCAS(tx.Model(&types.KnowledgeProcessingSpan{}).Where("knowledge_id=? AND attempt=? AND kind=? AND status IN ?", current.ID, attempt, types.SpanKindRoot, []string{types.SpanStatusPending, types.SpanStatusRunning}).Updates(map[string]any{"status": types.SpanStatusFailed, "finished_at": now, "error_code": "ENQUEUE_FAILED", "error_message": "Failed to enqueue processing task"}))
 	})
 }
 

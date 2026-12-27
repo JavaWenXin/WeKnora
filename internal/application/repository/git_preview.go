@@ -132,7 +132,42 @@ func (r *DataSourceRepository) ReadGitBindings(ctx context.Context, tenant uint6
 	if tenant == 0 || kb == "" || ds.TenantID != tenant || ds.KnowledgeBaseID != kb || ds.Type != types.ConnectorTypeGitRepo {
 		return nil, datasource.ErrDataSourceNotFound
 	}
-	return gitBindings(r.db.WithContext(ctx), ds)
+	db := r.db.WithContext(ctx)
+	bindings, err := gitBindings(db, ds)
+	if err != nil {
+		return nil, err
+	}
+	byDoc := make(map[string]*types.GitBinding)
+	for i := range bindings {
+		b := &bindings[i]
+		if b.Owned && b.KnowledgeID != "" && b.IntentID == "" && b.FileHash != "" {
+			byDoc[b.KnowledgeID] = b
+		}
+	}
+	if len(byDoc) == 0 {
+		return bindings, nil
+	}
+	rows, err := db.Table("git_publications p").Select("r.knowledge_id,r.ordinal,r.change_data,r.change_digest,t.scope_digest").
+		Joins("JOIN git_publish_results r ON r.knowledge_id=p.knowledge_id AND r.knowledge_id<>'' AND r.intent_id<>'' AND r.external_id=p.external_id AND r.status='completed' AND r.published_sha=p.published_sha").
+		Joins("JOIN git_preview_tasks t ON t.id=r.task_id AND t.commit_sha=p.published_sha").
+		Joins("JOIN git_previews v ON v.id=t.preview_id AND v.data_source_id=p.data_source_id AND v.tenant_id=p.tenant_id AND v.knowledge_base_id=p.knowledge_base_id").
+		Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=?", tenant, kb, source).Limit(types.GitPreviewEntryLimit).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var row gitResultRow
+		var scope string
+		if err := rows.Scan(&row.KnowledgeID, &row.Ordinal, &row.ChangeData, &row.ChangeDigest, &scope); err != nil {
+			return nil, err
+		}
+		b := byDoc[row.KnowledgeID]
+		if b != nil && row.decode(scope) == nil && row.Path == b.Path && row.BlobID == b.BlobID && row.FileHash == b.FileHash {
+			b.FingerprintVerified = true
+		}
+	}
+	return bindings, rows.Err()
 }
 
 func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) {
@@ -284,7 +319,7 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 		if err != nil {
 			return err
 		}
-		docs, err := gitDocuments(tx, p.TenantID, p.KnowledgeBaseID)
+		docs, err := gitPreviewDocuments(ctx, tx, &ds, rows)
 		if err != nil {
 			return err
 		}
@@ -331,7 +366,11 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 		}
 		results := make([]gitResultRow, len(p.Changes))
 		for i, c := range p.Changes {
+			repair := c.Kind == types.GitConflict && c.BlobID != "" && (c.Reason == "target_missing" || c.Reason == "target_unhealthy")
 			status := "skipped"
+			if repair {
+				status = "failed"
+			}
 			if c.Kind == types.GitAdded || c.Kind == types.GitUpdated {
 				status = "queued"
 			}
@@ -341,18 +380,35 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			}
 			results[i].ChangeData = string(data)
 			results[i].ChangeDigest = gitChangeDigest(task.ScopeDigest, i, string(data))
-			if status == "queued" {
+			if status == "queued" || repair {
 				results[i].PathDigest = gitPathDigest(c.Path)
 			}
 			results[i].GitPublishResult = types.GitPublishResult{TaskID: task.ID, Ordinal: i, Status: status, Reason: c.Reason}
-			if c.Kind == types.GitUnchanged {
+			if c.RecoveryTaskID != "" {
+				old, ok := docs.Recoveries[c.Path]
+				if !ok || old.TaskID != c.RecoveryTaskID {
+					return types.ErrGitClaimInvalid
+				}
+				if old.BlobID == c.BlobID {
+					results[i].KnowledgeID = old.KnowledgeID
+					results[i].Attempt = old.Attempt
+					results[i].SourceURL = old.SourceURL
+				}
+			}
+			if c.Kind == types.GitUpdated {
+				results[i].PublishedSHA = previous[c.Path].PublishedSHA
+			}
+			if c.Kind == types.GitUnchanged || repair {
 				b := previous[c.Path]
 				results[i].KnowledgeID = b.KnowledgeID
 				results[i].PublishedSHA = b.PublishedSHA
 				results[i].SourceURL = b.SourceURL
 			}
 		}
-		return tx.Table("git_publish_results").CreateInBatches(results, 50).Error
+		if err := tx.Table("git_publish_results").CreateInBatches(results, 50).Error; err != nil {
+			return err
+		}
+		return initGitCheckpoint(tx, p, task)
 	})
 	if err != nil {
 		return nil, err

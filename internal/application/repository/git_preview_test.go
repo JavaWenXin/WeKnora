@@ -65,8 +65,15 @@ func previewDatabase(t *testing.T, backend string) (*DataSourceRepository, *Data
 	migrate("up")
 	migrate("down")
 	migrate("up")
-	require.NoError(t, a.db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP)`).Error)
-	require.NoError(t, a.db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp)`).Error)
+	migration = "../../../migrations/sqlite/000064_git_recovery"
+	if backend == "postgres" {
+		migration = "../../../migrations/versioned/000150_git_recovery"
+	}
+	migrate("up")
+	migrate("down")
+	migrate("up")
+	require.NoError(t, a.db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP,parse_status text DEFAULT 'completed',pending_subtasks_count integer DEFAULT 0,enable_status text DEFAULT 'enabled')`).Error)
+	require.NoError(t, a.db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp,index_status text DEFAULT 'ready',is_enabled boolean DEFAULT true)`).Error)
 	require.NoError(t, a.db.Exec(`CREATE TABLE knowledge_bases(id text PRIMARY KEY,tenant_id bigint,deleted_at timestamp)`).Error)
 	require.NoError(t, a.db.Exec(`INSERT INTO knowledge_bases VALUES ('kb',1,NULL)`).Error)
 	require.NoError(t, a.db.Exec(`CREATE TABLE data_sources(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,type text,config text,deleted_at timestamp)`).Error)

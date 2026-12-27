@@ -48,5 +48,11 @@ export function useGitSession() {
     window.removeEventListener('storage', onStorage)
     window.removeEventListener('pageshow', checkSession)
   })
-  return { available, checkSession }
+  function sessionGuard() {
+    const user = auth.currentUserId
+    const tenant = auth.effectiveTenantId
+    return () => user === auth.currentUserId && tenant === auth.effectiveTenantId && checkSession()
+  }
+
+  return { available, checkSession, sessionGuard }
 }

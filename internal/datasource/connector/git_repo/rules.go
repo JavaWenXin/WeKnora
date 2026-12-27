@@ -1,16 +1,47 @@
 package git_repo
 
 import (
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"path"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"github.com/Tencent/WeKnora/internal/types"
 )
 
 type Rules struct {
 	include, exclude []pattern
 	PublishedPaths   map[string]bool
+	published        map[string]publishedBlob
 }
+
+type publishedBlob struct{ id, hash string }
+
+func (r *Rules) SetPublishedBindings(source string, bindings []types.GitBinding) {
+	r.PublishedPaths = make(map[string]bool, len(bindings))
+	r.published = make(map[string]publishedBlob, len(bindings))
+	for _, b := range bindings {
+		if !b.Owned || b.IntentID != "" && b.KnowledgeID == "" {
+			continue
+		}
+		r.PublishedPaths[b.Path] = true
+		if !b.FingerprintVerified || b.IntentID != "" || b.ManuallyModified || source == "" || b.DataSourceID != source || b.KnowledgeID == "" || b.Version == 0 || b.ProcessingVersion != types.GitProcessingVersion ||
+			b.ExternalID == "" || b.SourceURL == "" || !validObjectID(b.PublishedSHA) || !validObjectID(b.BlobID) || len(b.FileHash) != md5.Size*2 || strings.ToLower(b.FileHash) != b.FileHash {
+			continue
+		}
+		if _, err := time.Parse(time.RFC3339Nano, b.TargetVersion); err != nil {
+			continue
+		}
+		if _, err := hex.DecodeString(b.FileHash); err != nil {
+			continue
+		}
+		r.published[b.Path] = publishedBlob{id: b.BlobID, hash: b.FileHash}
+	}
+}
+
 type pattern struct {
 	raw   string
 	parts []string

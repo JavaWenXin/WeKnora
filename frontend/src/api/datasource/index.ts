@@ -202,6 +202,9 @@ export interface GitPreviewTask {
 }
 
 export interface GitTaskResult extends GitChange {
+  ordinal: number
+  retryable: boolean
+  retrieval_interrupted: boolean
   status: 'queued' | 'submitted' | 'processing' | 'completed' | 'skipped' | 'uncertain' | 'failed'
   knowledge_id?: string
   attempt?: number
@@ -210,11 +213,17 @@ export interface GitTaskResult extends GitChange {
 }
 
 export interface GitTaskView extends GitPreviewTask {
+  previous_failed_preview_id?: string
+  generation: number
   sha: string
   page: number
   page_size: number
   total: number
   results: GitTaskResult[]
+}
+
+export function retryGitTask(id: string, previewID: string, ordinal: number, generation: number, isSessionCurrent: () => boolean): Promise<GitPreviewTask> {
+  return post<GitPreviewTask>(`${gitPreviewsPath(id)}/${encodeURIComponent(previewID)}/task/retry`, { ordinal, generation }, { isSessionCurrent })
 }
 
 export function getLatestGitTask(id: string, page: number): Promise<GitTaskView> {

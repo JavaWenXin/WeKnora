@@ -162,6 +162,49 @@ func TestParseTargetTokenPath(t *testing.T) {
 	}
 }
 
+func TestGitHTTPTruncation(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, body string
+		truncated          bool
+	}{
+		{"refs", "GET", "0035secret", true},
+		{"shallow", "POST", "0035secret", true},
+		{"pack", "POST", "00000008NAK\nPACKsecret", true},
+		{"invalid refs", "GET", "0035secret", false},
+		{"invalid shallow", "POST", "0035secret", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, cfg, remote := fixture(t)
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != tc.method {
+					line := remote.head + " refs/heads/main\x00shallow\n"
+					fmt.Fprintf(w, "001e# service=git-upload-pack\n0000%04x%s0000", len(line)+4, line)
+					return
+				}
+				if tc.truncated {
+					w.Header().Set("Content-Length", fmt.Sprint(len(tc.body)+1))
+				}
+				io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			cfg.Settings["repo_url"] = srv.URL + "/r.git"
+			c.client.base.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			check := func(err error) {
+				t.Helper()
+				if err == nil || errors.Is(err, ErrTransport) != tc.truncated || strings.Contains(err.Error(), "secret") {
+					t.Errorf("err=%v, retryable=%v, want %v", err, errors.Is(err, ErrTransport), tc.truncated)
+				}
+			}
+			if tc.method == "GET" {
+				_, err := c.client.resolveHead(t.Context(), target{repoURL: srv.URL + "/r.git", branch: "main"}, "")
+				check(err)
+			}
+			_, err := c.ReadConfirmed(t.Context(), 1, "s", fixedConfig(cfg), remote.head, map[string]string{"a.md": remote.head}, 10)
+			check(err)
+		})
+	}
+}
+
 func TestResolveHeadResponseLimits(t *testing.T) {
 	allowLocal(t)
 	const sha = "1234567890123456789012345678901234567890"

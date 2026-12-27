@@ -21,6 +21,7 @@ test('Git preview keeps separate creation, publication consent and task pages sc
   await api.previewGit('s', ['**'], [], ['a.md'])
   await api.getLatestGitTask('s/1', 1)
   await api.getGitTask('s', 'p/2', 3)
+  await api.retryGitTask('s/1', 'p/2', 57, 8, () => true)
   const path = '/api/v1/datasource/s/git/previews'
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
     ['POST', path, { include: ['**'], exclude: [] }],
@@ -30,5 +31,38 @@ test('Git preview keeps separate creation, publication consent and task pages sc
     ['POST', path, { include: ['**'], exclude: [], create_separate: ['a.md'] }],
     ['GET', '/api/v1/datasource/s%2F1/git/tasks/latest?page=1&page_size=50', null],
     ['GET', `${path}/p%2F2/task?page=3&page_size=50`, null],
+    ['POST', '/api/v1/datasource/s%2F1/git/previews/p%2F2/task/retry', { ordinal: 57, generation: 8 }],
   ])
+})
+
+
+test('Git retry rejects stale requests before token refresh and before replay', async () => {
+  const compile = (file: string) => ts.transpileModule(readFileSync(new URL(file, import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  let send: any, reject: any, config: any
+  let active = true, refreshed = 0, replayed = 0
+  const instance = Object.assign(() => { replayed++ }, {
+    interceptors: { request: { use(fn: any) { send = fn } }, response: { use(_: any, fn: any) { reject = fn } } },
+    post(url: string, _: unknown, options: object) { config = { url, headers: {}, ...options } },
+  })
+  const requests = {}, api: Record<string, any> = {}
+  const mocks: Record<string, any> = {
+    axios: { create: () => instance }, './api-base': { getApiBaseUrl: () => '' },
+    './authRefresh': { isEmbedPage: () => false, refreshAccessTokenShared: async () => { refreshed++; active = false; return 'new' } },
+    './index': { generateRandomString: () => 'id' }, '@/i18n': { global: { t: String } },
+  }
+  runInNewContext(compile('../../utils/request.ts'), { exports: requests, require: (key: string) => mocks[key], Blob,
+    localStorage: { getItem: () => null } })
+  runInNewContext(compile('./index.ts'), { exports: api, require: () => requests })
+  api.retryGitTask('s', 'p', 0, 4, () => active)
+  const unauthorized = () => reject({ config, response: { status: 401, data: {} } })
+  active = false
+  await assert.rejects(unauthorized)
+  assert.equal(refreshed, 0)
+  await assert.rejects(async () => send(config))
+  active = true
+  await assert.rejects(unauthorized)
+  assert.equal(refreshed, 1)
+  assert.equal(replayed, 0)
 })

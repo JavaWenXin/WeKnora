@@ -3,7 +3,9 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/datasource"
 	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
@@ -22,14 +24,21 @@ func gitCAS(q *gorm.DB) error {
 	return nil
 }
 
-func (r *DataSourceRepository) LatestGitTaskPreview(ctx context.Context, tenant uint64, kb, source, user string) (string, error) {
+func (r *DataSourceRepository) GitTaskPreviewBefore(ctx context.Context, scope *types.GitPreview, before *types.GitPreviewTask) (string, error) {
+	q := r.db.WithContext(ctx).Table("git_previews p").Joins("JOIN git_preview_tasks t ON t.preview_id=p.id").
+		Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND p.user_id=? AND p.consumed_at IS NOT NULL AND t.status<>'pending'", scope.TenantID, scope.KnowledgeBaseID, scope.DataSourceID, scope.UserID)
+	if before != nil {
+		q = q.Where("t.publication_version=1 AND t.status IN ('partial','failed') AND (t.created_at,t.id)<(?,?)", before.CreatedAt, before.ID)
+	}
 	var ids []string
-	err := r.db.WithContext(ctx).Table("git_previews p").Joins("JOIN git_preview_tasks t ON t.preview_id=p.id").Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND p.user_id=? AND p.consumed_at IS NOT NULL AND t.status<>'pending'", tenant, kb, source, user).Order("t.created_at DESC,t.id DESC").Limit(1).Pluck("p.id", &ids).Error
-	if err != nil {
+	if err := q.Order("t.created_at DESC,t.id DESC").Limit(1).Pluck("p.id", &ids).Error; err != nil {
 		return "", err
 	}
 	if len(ids) == 0 {
-		return "", datasource.ErrDataSourceNotFound
+		if before == nil {
+			return "", datasource.ErrDataSourceNotFound
+		}
+		return "", nil
 	}
 	return ids[0], nil
 }
@@ -57,11 +66,18 @@ func (r *DataSourceRepository) StartGitTask(ctx context.Context, id, from string
 		if err := gitCAS(tx.Model(&task).Where("id=? AND status=? AND generation=?", id, from, generation).Updates(map[string]any{"status": "running", "generation": generation + 1})); err != nil {
 			return err
 		}
+		if err := acquireGitLease(tx, id); err != nil {
+			return err
+		}
 		auth, err := authorizeGitPublication(ctx, tx, ds, id)
 		if err != nil {
 			return err
 		}
 		p, task = auth.GitPreview, *auth.task
+		p.ExecutionGeneration = task.Generation
+		if from == "queued" && generation > 0 {
+			return releaseUnwrittenGitClaims(tx, auth)
+		}
 		return nil
 	})
 	return p, &task, err
@@ -77,7 +93,7 @@ func (r *DataSourceRepository) CheckGitExecution(ctx context.Context, p *types.G
 		if err != nil {
 			return err
 		}
-		if current.ID != p.ID || current.UserID != p.UserID || current.SHA != p.SHA {
+		if current.task.Generation != p.ExecutionGeneration || current.ID != p.ID || current.UserID != p.UserID || current.SHA != p.SHA {
 			return types.ErrGitClaimInvalid
 		}
 		return nil
@@ -121,20 +137,70 @@ func (r *DataSourceRepository) GitProgress(ctx context.Context, id string, start
 	return rows, nil
 }
 
-func (r *DataSourceRepository) SetGitResult(ctx context.Context, item types.GitPublishResult, from string) error {
-	return gitCAS(r.db.WithContext(ctx).Model(&types.GitPublishResult{}).Where("task_id=? AND ordinal=? AND status=?", item.TaskID, item.Ordinal, from).Updates(map[string]any{"status": item.Status, "reason": item.Reason, "attempt": item.Attempt}))
+func (r *DataSourceRepository) SetGitResult(ctx context.Context, item types.GitPublishResult, from string, generation int) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := checkGitLease(tx, item.TaskID, generation); err != nil {
+			return err
+		}
+		q := tx.Model(&types.GitPublishResult{}).Where("task_id=? AND ordinal=? AND status=?", item.TaskID, item.Ordinal, from)
+		if from == "submitted" {
+			q = q.Where("attempt=?", item.Attempt)
+		}
+		if err := gitCAS(q.Updates(map[string]any{"status": item.Status, "reason": item.Reason, "attempt": item.Attempt})); err != nil {
+			return err
+		}
+		return recordGitAttempt(tx, item.TaskID, item.Ordinal)
+	})
 }
 
 func (r *DataSourceRepository) FinishGitTask(ctx context.Context, id, from, status, reason string, generation int) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if from == "running" {
+			if err := checkGitLease(tx, id, generation); err != nil {
+				return err
+			}
+		}
 		if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status=? AND generation=?", id, from, generation).Update("status", status)); err != nil {
 			return err
 		}
 		if reason == "" {
 			return nil
 		}
-		return tx.Model(&types.GitPublishResult{}).Where("task_id=? AND status IN ?", id, []string{"queued", "submitted", "processing"}).Updates(map[string]any{"status": "failed", "reason": reason}).Error
+		if reason == "task_invalid" {
+			if err := tx.Model(&types.GitPublishResult{}).Where("task_id=? AND status IN ('submitted','processing')", id).Update("reason", reason).Error; err != nil {
+				return err
+			}
+		}
+		return failGitResults(tx, id, generation, reason, []string{"queued"})
 	})
+}
+
+func (r *DataSourceRepository) FailGitQueued(ctx context.Context, task *types.GitPreviewTask, reason string) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := checkGitLease(tx, task.ID, task.Generation); err != nil {
+			return err
+		}
+		if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status='running' AND generation=?", task.ID, task.Generation).UpdateColumn("status", "running")); err != nil {
+			return err
+		}
+		return failGitResults(tx, task.ID, task.Generation, reason, []string{"queued"})
+	})
+}
+
+func failGitResults(tx *gorm.DB, id string, generation int, reason string, pending []string) error {
+	history := tx.Exec(`INSERT INTO git_publish_attempts(task_id,ordinal,generation,attempt,knowledge_id,intent_id,status,reason)
+ SELECT task_id,ordinal,?,attempt,knowledge_id,intent_id,'failed',? FROM git_publish_results WHERE task_id=? AND status IN ?`, generation, reason, id, pending)
+	if history.Error != nil {
+		return history.Error
+	}
+	result := tx.Model(&types.GitPublishResult{}).Where("task_id=? AND status IN ?", id, pending).Updates(map[string]any{"status": "failed", "reason": reason})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != history.RowsAffected {
+		return types.ErrGitClaimInvalid
+	}
+	return touchGitProgress(tx, id)
 }
 
 type gitWriteKey struct{}
@@ -150,7 +216,11 @@ type gitWrite struct {
 
 func guardGitWrite(ctx context.Context, tx *gorm.DB, before, after *types.Knowledge) error {
 	w, ok := ctx.Value(gitWriteKey{}).(gitWrite)
-	if !ok || w.IntentID == "" || after.TenantID != w.TenantID || after.KnowledgeBaseID != w.KnowledgeBaseID || after.Channel != types.ConnectorTypeGitRepo || (before == nil) != (w.KnowledgeID == "") {
+	target := w.KnowledgeID
+	if w.ReplacementID != "" {
+		target = w.ReplacementID
+	}
+	if !ok || w.IntentID == "" || after.TenantID != w.TenantID || after.KnowledgeBaseID != w.KnowledgeBaseID || after.Channel != types.ConnectorTypeGitRepo || (before == nil) != (target == "" || w.Missing) {
 		return types.ErrGitClaimInvalid
 	}
 	ds, err := lockGitPublication(tx, w.TenantID, w.KnowledgeBaseID, w.DataSourceID)
@@ -166,47 +236,75 @@ func guardGitWrite(ctx context.Context, tx *gorm.DB, before, after *types.Knowle
 		return err
 	}
 	c, ordinal, err := p.change(tx, pub.Path)
-	if err != nil || ordinal != w.ordinal || p.SHA != pub.IntentSHA || c.BindingVersion != pub.BindingVersion || c.BlobID != pub.IntentBlob || c.FileHash != pub.IntentHash {
+	if err != nil {
+		return err
+	}
+	if p.task.Generation != w.Generation || ordinal != w.ordinal || p.SHA != pub.IntentSHA || c.BindingVersion != pub.BindingVersion || c.BlobID != pub.IntentBlob || c.FileHash != pub.IntentHash {
 		return types.ErrGitClaimInvalid
 	}
 	if !validGitTarget(after, pub) {
 		return types.ErrGitClaimInvalid
 	}
+	if (c.RecoveryTaskID != "" && w.ReplacementID == "") || (c.RecoveryTaskID == "" && w.ReplacementID != "") {
+		return types.ErrGitClaimInvalid
+	}
+	if (c.RepairTarget() || c.RecoveryTaskID != "") && before != nil {
+		if err := lockParseAttempt(tx, before.ID); err != nil {
+			return err
+		}
+	}
 	if before != nil {
 		var current types.Knowledge
-		if before.ID != w.KnowledgeID || !before.UpdatedAt.Equal(w.TargetUpdatedAt) {
+		if before.ID != target || !before.UpdatedAt.Equal(w.TargetUpdatedAt) {
 			return types.ErrGitClaimInvalid
 		}
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,updated_at,channel,file_name,file_hash,metadata").Where("tenant_id=? AND knowledge_base_id=? AND id=?", w.TenantID, w.KnowledgeBaseID, w.KnowledgeID).Take(&current).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,updated_at,channel,file_name,file_hash,metadata").Where("tenant_id=? AND knowledge_base_id=? AND id=?", w.TenantID, w.KnowledgeBaseID, target).Take(&current).Error; err != nil {
 			return err
 		}
 		if current.Channel != types.ConnectorTypeGitRepo || !current.UpdatedAt.Equal(w.TargetUpdatedAt) {
 			return types.ErrGitClaimInvalid
 		}
-		if err := checkGitManualEdits(tx, w.KnowledgeID); err != nil {
+		if err := checkGitManualEdits(tx, target); err != nil {
 			return err
 		}
-		if err := lockGitChunks(tx, w.TenantID, w.KnowledgeBaseID, w.KnowledgeID, false); err != nil {
+		if err := lockGitChunks(tx, w.TenantID, w.KnowledgeBaseID, target, false); err != nil {
 			return err
 		}
 	}
 	rows, err := gitBindings(tx.Where("path=?", pub.Path), ds)
-	if err != nil || len(rows) != 1 {
+	if err != nil {
+		return err
+	}
+	if len(rows) != 1 {
 		return types.ErrGitClaimInvalid
 	}
 	b := rows[0]
 	if b.IntentID != w.IntentID || b.Version != c.BindingVersion || b.KnowledgeID != w.KnowledgeID || b.ExternalID != w.ExternalID {
 		return types.ErrGitClaimInvalid
 	}
+	if err := guardGitRepair(tx, ds, b, c, pub.TaskID, ordinal); err != nil {
+		return err
+	}
 	b.IntentID = ""
 	docs, err := gitDocuments(tx.Where("file_name=? OR file_hash=? OR id=? OR CAST(metadata AS TEXT) LIKE ?", after.FileName, after.FileHash, w.KnowledgeID, "%"+w.ExternalID+"%"), w.TenantID, w.KnowledgeBaseID)
 	if err != nil {
 		return err
 	}
-	if reason := gitrepo.Conflict(docs, ds.ID, w.ExternalID, b, c); reason != "" && !(reason == "manual_name" && c.CreateSeparate) {
+	if c.RecoveryTaskID != "" {
+		old, err := gitRecoveryTarget(tx, ds, p, b, docs, c, true)
+		if err != nil {
+			return err
+		}
+		if old.KnowledgeID != target || old.BlobID == c.BlobID || w.Missing {
+			return types.ErrGitClaimInvalid
+		}
+	} else if reason := gitrepo.Conflict(docs, ds.ID, w.ExternalID, b, c); !allowedGitWrite(c, reason, docs) || w.Missing != (reason == "target_missing") {
 		return &types.GitConflictError{Reason: reason}
 	}
-	return gitCAS(tx.Model(&types.GitPublishResult{}).Where("task_id=? AND ordinal=? AND status='queued'", pub.TaskID, w.ordinal).Updates(map[string]any{"status": "submitted", "knowledge_id": after.ID, "previous_id": w.KnowledgeID, "external_id": w.ExternalID, "intent_id": w.IntentID, "source_url": after.GetMetadata()["source_url"]}))
+	if err := gitCAS(tx.Model(&types.GitPublishResult{}).Where("task_id=? AND ordinal=? AND status='queued'", pub.TaskID, w.ordinal).Updates(map[string]any{"status": "submitted", "knowledge_id": after.ID, "previous_id": w.KnowledgeID, "external_id": w.ExternalID, "intent_id": w.IntentID, "source_url": after.GetMetadata()["source_url"]})); err != nil {
+		return err
+	}
+	return recordGitAttempt(tx, pub.TaskID, w.ordinal)
 }
 
 func validGitTarget(k *types.Knowledge, p gitPublication) bool {
@@ -221,7 +319,7 @@ func gitDocumentResult(tx *gorm.DB, id string) *gorm.DB {
 
 func checkGitManualEdits(tx *gorm.DB, id string) error {
 	var result struct{ TagsManuallyEdited, ChunksManuallyEdited bool }
-	if err := gitDocumentResult(tx, id).Select("tags_manually_edited,chunks_manually_edited").Take(&result).Error; err != nil {
+	if err := gitDocumentResult(tx, id).Select("tags_manually_edited,chunks_manually_edited").Order("tags_manually_edited DESC,chunks_manually_edited DESC").Take(&result).Error; err != nil {
 		return err
 	}
 	if result.TagsManuallyEdited || result.ChunksManuallyEdited {
@@ -233,11 +331,12 @@ func checkGitManualEdits(tx *gorm.DB, id string) error {
 func lockGitChunks(tx *gorm.DB, tenant uint64, kb, id string, indexed bool) error {
 	fields := "content_revision"
 	if indexed {
-		fields += ",index_status"
+		fields += ",index_status,is_enabled"
 	}
 	var chunks []struct {
 		ContentRevision int
 		IndexStatus     string
+		IsEnabled       bool
 	}
 	if err := tx.Table("chunks").Clauses(clause.Locking{Strength: "SHARE"}).Select(fields).Where("tenant_id=? AND knowledge_base_id=? AND knowledge_id=? AND deleted_at IS NULL", tenant, kb, id).Find(&chunks).Error; err != nil {
 		return err
@@ -252,11 +351,21 @@ func lockGitChunks(tx *gorm.DB, tenant uint64, kb, id string, indexed bool) erro
 		if indexed && c.IndexStatus == "processing" {
 			return types.ErrGitProcessing
 		}
-		if indexed && c.IndexStatus != "ready" {
+		if indexed && (!c.IsEnabled || c.IndexStatus != "ready") {
 			return types.ErrGitClaimInvalid
 		}
 	}
 	return nil
+}
+
+func checkGitDocumentEdits(tx *gorm.DB, k *types.Knowledge) error {
+	// Git 文件以原文件名在根目录创建，原生解析会改 updated_at，但不会改这些人工属性。
+	var custom map[string]any
+	if k.Title != k.FileName || k.FolderPath != "" || k.GetMetadata()[types.GitManualDescriptionKey] != "" ||
+		len(k.CustomMetadata) > 0 && (json.Unmarshal(k.CustomMetadata, &custom) != nil || len(custom) > 0) {
+		return &types.GitConflictError{Reason: "manually_modified"}
+	}
+	return checkGitManualEdits(tx, k.ID)
 }
 
 func verifyGitProcessing(tx *gorm.DB, pub gitPublication, id string) error {
@@ -264,23 +373,22 @@ func verifyGitProcessing(tx *gorm.DB, pub gitPublication, id string) error {
 		return err
 	}
 	var item types.GitPublishResult
-	if err := tx.Where("task_id=? AND intent_id=? AND knowledge_id=? AND previous_id=? AND external_id=? AND status='processing'", pub.TaskID, pub.IntentID, id, pub.KnowledgeID, pub.ExternalID).Take(&item).Error; err != nil {
+	if err := tx.Where("task_id=? AND intent_id=? AND knowledge_id=? AND previous_id=? AND external_id=? AND status IN ('processing','submitted')", pub.TaskID, pub.IntentID, id, pub.KnowledgeID, pub.ExternalID).Take(&item).Error; err != nil {
 		return err
 	}
 	var k types.Knowledge
-	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,file_hash,file_name,title,folder_path,custom_metadata,metadata,channel,parse_status,pending_subtasks_count").Where("tenant_id=? AND knowledge_base_id=? AND id=?", pub.TenantID, pub.KnowledgeBaseID, id).Take(&k).Error; err != nil {
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,file_hash,file_name,title,folder_path,custom_metadata,metadata,channel,parse_status,pending_subtasks_count,enable_status,updated_at").Where("tenant_id=? AND knowledge_base_id=? AND id=?", pub.TenantID, pub.KnowledgeBaseID, id).Take(&k).Error; err != nil {
 		return err
 	}
 	if !validGitTarget(&k, pub) || item.SourceURL != k.GetMetadata()["source_url"] || item.Attempt <= 0 {
 		return types.ErrGitClaimInvalid
 	}
-	// Git 文件以原文件名在根目录创建，原生解析会改 updated_at，但不会改这些人工属性。
-	var custom map[string]any
-	if k.Title != k.FileName || k.FolderPath != "" || k.GetMetadata()[types.GitManualDescriptionKey] != "" ||
-		len(k.CustomMetadata) > 0 && (json.Unmarshal(k.CustomMetadata, &custom) != nil || len(custom) > 0) {
-		return &types.GitConflictError{Reason: "manually_modified"}
+	if id == pub.KnowledgeID {
+		if err := verifyGitReparse(tx, item); err != nil {
+			return err
+		}
 	}
-	if err := checkGitManualEdits(tx, id); err != nil {
+	if err := checkGitDocumentEdits(tx, &k); err != nil {
 		return err
 	}
 	var root, embedding types.KnowledgeProcessingSpan
@@ -296,8 +404,19 @@ func verifyGitProcessing(tx *gorm.DB, pub gitPublication, id string) error {
 	if k.ParseStatus == types.ParseStatusFailed || k.ParseStatus == types.ParseStatusCancelled || root.Status == types.SpanStatusFailed || root.Status == types.SpanStatusCancelled {
 		return types.ErrGitNativeFailed
 	}
-	if k.ParseStatus != types.ParseStatusCompleted || k.PendingSubtasksCount != 0 || root.Status != types.SpanStatusDone {
+	if k.ParseStatus != types.ParseStatusCompleted || root.Status != types.SpanStatusDone {
 		return types.ErrGitProcessing
+	}
+	// 原生超时清理不再扫描已解析完成的文档。
+	stalled := time.Since(k.UpdatedAt) >= 2*time.Hour
+	if k.PendingSubtasksCount != 0 {
+		if stalled {
+			return types.ErrGitClaimInvalid
+		}
+		return types.ErrGitProcessing
+	}
+	if k.EnableStatus != "enabled" {
+		return types.ErrGitClaimInvalid
 	}
 	if err := spans().Where("attempt=? AND kind=? AND name=?", item.Attempt, types.SpanKindStage, types.StageEmbedding).Order("id DESC").Take(&embedding).Error; err != nil {
 		return err
@@ -306,7 +425,13 @@ func verifyGitProcessing(tx *gorm.DB, pub gitPublication, id string) error {
 		return types.ErrGitNativeFailed
 	}
 	if err := lockGitChunks(tx, pub.TenantID, pub.KnowledgeBaseID, id, true); err != nil {
+		if errors.Is(err, types.ErrGitProcessing) && stalled {
+			return types.ErrGitClaimInvalid
+		}
 		return err
 	}
-	return gitCAS(tx.Model(&types.GitPublishResult{}).Where("task_id=? AND ordinal=? AND status='processing'", pub.TaskID, item.Ordinal).Updates(map[string]any{"status": "completed", "published_sha": pub.IntentSHA}))
+	if err := gitCAS(tx.Model(&types.GitPublishResult{}).Where("task_id=? AND ordinal=? AND status=?", pub.TaskID, item.Ordinal, item.Status).Updates(map[string]any{"status": "completed", "reason": "", "failed_version": "", "attempt": item.Attempt, "published_sha": pub.IntentSHA})); err != nil {
+		return err
+	}
+	return recordGitAttempt(tx, pub.TaskID, item.Ordinal)
 }

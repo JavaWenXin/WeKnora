@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"time"
 
@@ -28,10 +29,10 @@ type gitTransport struct{ base http.RoundTripper }
 type transferKey struct{}
 type transferBudget struct {
 	remaining int64
-	exceeded  bool
+	readErr   error
 }
 
-// go-git 会将响应解码错误转为字符串，需在读取时记录超限。
+// go-git 会将响应解码错误转为字符串，需在读取时记录传输错误。
 type limitedPackBody struct {
 	io.ReadCloser
 	budget *transferBudget
@@ -41,7 +42,9 @@ func (b limitedPackBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	var limit *http.MaxBytesError
 	if errors.As(err, &limit) {
-		b.budget.exceeded = true
+		b.budget.readErr = errQuota
+	} else if errors.Is(err, io.ErrUnexpectedEOF) {
+		b.budget.readErr = ErrTransport
 	}
 	return n, err
 }
@@ -60,16 +63,23 @@ func (g gitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		res.ContentLength = 0
 	case req.Method == http.MethodPost && budget != nil:
 		res.Body = limitedPackBody{http.MaxBytesReader(nil, res.Body, budget.remaining), budget}
-	case req.Method == http.MethodGet && budget != nil:
+	case req.Method == http.MethodGet:
 		defer res.Body.Close()
-		refs, err := io.ReadAll(http.MaxBytesReader(nil, res.Body, min(maxRefBytes, budget.remaining)))
+		limit := int64(maxRefBytes)
+		if budget != nil {
+			limit = min(limit, budget.remaining)
+		}
+		refs, err := io.ReadAll(http.MaxBytesReader(nil, res.Body, limit))
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, ErrTransport
+		}
 		if err != nil {
 			return nil, err
 		}
-		budget.remaining -= int64(len(refs))
+		if budget != nil {
+			budget.remaining -= int64(len(refs))
+		}
 		res.Body = io.NopCloser(bytes.NewReader(refs))
-	case req.Method == http.MethodGet:
-		res.Body = http.MaxBytesReader(nil, res.Body, maxRefBytes)
 	}
 	return res, nil
 }
@@ -129,8 +139,14 @@ func (c *gitClient) newUploadPackSession(t target, token string) (transport.Uplo
 }
 
 // Remote errors may include arbitrary response bodies or redirect URLs.
+var ErrTransport = errors.New("git transport failed")
+
 func gitError(err error) error {
-	for _, kind := range []error{context.Canceled, context.DeadlineExceeded, transport.ErrAuthenticationRequired, transport.ErrAuthorizationFailed, transport.ErrRepositoryNotFound} {
+	var unexpected *plumbing.UnexpectedError
+	if errors.As(err, &unexpected) {
+		err = unexpected.Err
+	}
+	for _, kind := range []error{context.Canceled, context.DeadlineExceeded, ErrTransport, transport.ErrAuthenticationRequired, transport.ErrAuthorizationFailed, transport.ErrRepositoryNotFound} {
 		if errors.Is(err, kind) {
 			return kind
 		}
@@ -138,6 +154,18 @@ func gitError(err error) error {
 	var cert *tls.CertificateVerificationError
 	if errors.As(err, &cert) {
 		return errors.New("git TLS certificate verification failed")
+	}
+	var op *net.OpError
+	var dns *net.DNSError
+	var response *githttp.Err
+	if errors.As(err, &op) || errors.As(err, &dns) {
+		return ErrTransport
+	}
+	if errors.As(err, &response) && response.Response != nil {
+		code := response.StatusCode()
+		if code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500 {
+			return ErrTransport
+		}
 	}
 	return errors.New("git transport failed")
 }
@@ -147,8 +175,8 @@ func snapshotError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if budget, _ := ctx.Value(transferKey{}).(*transferBudget); budget != nil && budget.exceeded {
-		return errQuota
+	if budget, _ := ctx.Value(transferKey{}).(*transferBudget); budget != nil && budget.readErr != nil {
+		return budget.readErr
 	}
 	return gitError(err)
 }

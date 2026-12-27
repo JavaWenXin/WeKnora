@@ -42,8 +42,9 @@ func publicationTask(t *testing.T, r *DataSourceRepository, source, name string,
 	task, err := r.ConsumeGitPreview(ctx, p, false, func(*types.DataSource, []types.GitBinding, types.GitDocuments) error { return nil }, version == 1)
 	require.NoError(t, err)
 	if version == 1 {
-		_, _, err = r.StartGitTask(ctx, task.ID, "queued", 0)
-		require.NoError(t, err)
+		_, started, startErr := r.StartGitTask(ctx, task.ID, "queued", 0)
+		require.NoError(t, startErr)
+		p.ExecutionGeneration = started.Generation
 	}
 	return p, task.ID
 }
@@ -251,6 +252,9 @@ func TestGitPublicationLegacyMigration(t *testing.T) {
 				require.NoError(t, err)
 				return a.db.Exec(string(data)).Error
 			}
+			down, err := os.ReadFile("../../../migrations/" + map[string]string{"sqlite": "sqlite/000064", "postgres": "versioned/000150"}[backend] + "_git_recovery.down.sql")
+			require.NoError(t, err)
+			require.NoError(t, a.db.Exec(string(down)).Error)
 			require.NoError(t, run("down"))
 			for _, owner := range []string{"src", "other"} {
 				require.NoError(t, a.db.Exec(`INSERT INTO git_bindings VALUES(1,'kb',?,'https://example.org/a.git','main','a.md',?,?,'markdown-v1',false,1)`, owner, owner, strings.Repeat("a", 40)).Error)
@@ -280,7 +284,7 @@ func TestGitPublicationGuards(t *testing.T) {
 					require.NoError(t, err)
 					metadata := fmt.Sprintf(`{"datasource_id":"src","external_id":%q}`, c.ExternalID)
 					require.NoError(t, a.db.Exec(`INSERT INTO knowledges(id,tenant_id,knowledge_base_id,file_name,file_hash,channel,metadata) VALUES('doc',1,'kb','a.md',?,'git_repo',?)`, p.Changes[0].FileHash, metadata).Error)
-					require.NoError(t, a.db.Exec(`INSERT INTO chunks VALUES('c',1,'kb','doc',0,NULL),('other',2,'kb','doc',2,NULL),('other-kb',1,'other','doc',1,NULL),('deleted',1,'kb','doc',1,CURRENT_TIMESTAMP)`).Error)
+					require.NoError(t, a.db.Exec(`INSERT INTO chunks(id,tenant_id,knowledge_base_id,knowledge_id,content_revision,deleted_at) VALUES('c',1,'kb','doc',0,NULL),('other',2,'kb','doc',2,NULL),('other-kb',1,'other','doc',1,NULL),('deleted',1,'kb','doc',1,CURRENT_TIMESTAMP)`).Error)
 					readyGit(t, a, *c, "doc")
 					switch scenario {
 					case "key_scope":
@@ -443,7 +447,7 @@ func readyGit(t *testing.T, r *DataSourceRepository, c types.GitClaim, id string
 	t.Helper()
 	db := r.db
 	if !db.Migrator().HasTable("knowledge_processing_spans") {
-		for _, stmt := range []string{"CREATE TABLE knowledge_tag_relations(knowledge_id text, tag_id text, created_at timestamp, PRIMARY KEY(knowledge_id,tag_id))", "ALTER TABLE knowledges ADD COLUMN folder_path text DEFAULT ''", "ALTER TABLE knowledges ADD COLUMN title text DEFAULT 'a.md'", "ALTER TABLE knowledges ADD COLUMN custom_metadata text DEFAULT '{}'", "ALTER TABLE knowledges ADD COLUMN parse_status text DEFAULT 'completed'", "ALTER TABLE knowledges ADD COLUMN pending_subtasks_count integer DEFAULT 0", "ALTER TABLE chunks ADD COLUMN index_status text DEFAULT 'ready'", "CREATE TABLE knowledge_processing_spans(id integer,knowledge_id text,attempt integer,kind text,name text,status text)"} {
+		for _, stmt := range []string{"CREATE TABLE knowledge_tag_relations(knowledge_id text, tag_id text, created_at timestamp, PRIMARY KEY(knowledge_id,tag_id))", "ALTER TABLE knowledges ADD COLUMN folder_path text DEFAULT ''", "ALTER TABLE knowledges ADD COLUMN title text DEFAULT 'a.md'", "ALTER TABLE knowledges ADD COLUMN custom_metadata text DEFAULT '{}'", "CREATE TABLE knowledge_processing_spans(id integer,knowledge_id text,attempt integer,kind text,name text,status text)"} {
 			require.NoError(t, db.Exec(stmt).Error)
 		}
 	}
@@ -470,7 +474,12 @@ func TestGitPublicationLateAttempt(t *testing.T) {
 			readyGit(t, a, *c, "doc")
 			for _, stmt := range []string{"UPDATE knowledges SET parse_status='processing'", "UPDATE knowledges SET parse_status='failed'", "UPDATE knowledges SET parse_status='completed',pending_subtasks_count=1", "UPDATE chunks SET index_status='failed'", "UPDATE knowledges SET pending_subtasks_count=0", "UPDATE knowledge_processing_spans SET status='failed' WHERE kind='stage'", "UPDATE chunks SET index_status='ready'", "INSERT INTO knowledge_processing_spans VALUES(3,'doc',2,'root','knowledge_processing','done')", "UPDATE knowledge_processing_spans SET status='done'"} {
 				require.NoError(t, a.db.Exec(stmt).Error)
-				require.Error(t, a.CompleteGitPath(ctx, *c, "doc"), stmt)
+				tx := a.db.Begin()
+				require.NoError(t, tx.Error)
+				isolated := &DataSourceRepository{db: tx}
+				err := isolated.CompleteGitPath(ctx, *c, "doc")
+				require.NoError(t, tx.Rollback().Error)
+				require.Error(t, err, stmt)
 			}
 			rows, err := a.ReadGitBindings(ctx, 1, "kb", "src")
 			require.NoError(t, err)

@@ -46,14 +46,27 @@ func Conflict(docs types.GitDocuments, source, external string, b types.GitBindi
 	}
 	if b.KnowledgeID != "" {
 		doc, found := docs.ByID[b.KnowledgeID]
-		if !found && b.FileHash == "" {
+		if doc.ManuallyEdited || doc.EditedChunks || found && b.TargetVersion != "" && doc.UpdatedAt.UTC().Format(time.RFC3339Nano) != b.TargetVersion {
+			return "manually_modified"
+		}
+		if c.Kind == types.GitPendingDisable && !found && b.FileHash == "" {
 			return ""
 		}
-		if doc.ManuallyEdited || doc.EditedChunks || b.TargetVersion != "" && doc.UpdatedAt.UTC().Format(time.RFC3339Nano) != b.TargetVersion {
+		if b.FileHash == "" || b.TargetVersion == "" || !validObjectID(b.PublishedSHA) || b.SourceURL == "" {
+			return "target_unverified"
+		}
+		if !found {
+			return "target_missing"
+		}
+		if doc.Channel != types.ConnectorTypeGitRepo || doc.SourceID != source || doc.ExternalID != external || doc.FileHash != b.FileHash || doc.FileName != path.Base(c.Path) ||
+			doc.Path != c.Path || ExternalID(doc.RepoURL, doc.Branch, doc.Path) != external || doc.PublishedSHA != b.PublishedSHA || doc.BlobID != b.BlobID || doc.SourceURL != b.SourceURL {
 			return "manually_modified"
 		}
-		if !found || doc.SourceID != source || doc.ExternalID != external || b.FileHash != "" && (doc.FileHash != b.FileHash || doc.FileName != path.Base(c.Path)) {
-			return "manually_modified"
+		if b.BlobID == c.BlobID && b.FileHash != c.FileHash {
+			return "target_unverified"
+		}
+		if !doc.Healthy {
+			return "target_unhealthy"
 		}
 		return ""
 	}

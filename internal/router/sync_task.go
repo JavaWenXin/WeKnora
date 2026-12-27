@@ -23,12 +23,13 @@ import (
 // SyncTaskExecutor executes tasks synchronously (in a goroutine) without Redis.
 // Used in Lite mode as a drop-in replacement for *asynq.Client.
 type SyncTaskExecutor struct {
-	mu         sync.RWMutex
-	handlers   map[string]func(context.Context, *asynq.Task) error
-	pendingIDs map[string]struct{}
-	closed     bool
-	stopCh     chan struct{}
-	wg         sync.WaitGroup
+	mu             sync.RWMutex
+	handlers       map[string]func(context.Context, *asynq.Task) error
+	pendingIDs     map[string]struct{}
+	closed         bool
+	stopCh         chan struct{}
+	wg             sync.WaitGroup
+	cancelRecovery context.CancelFunc
 	// onFinalFailure mirrors the asynq dead-letter callback: it runs once a
 	// task exhausts its retries, so a document whose task gave up is marked
 	// failed instead of spinning until the housekeeping sweep.
@@ -51,6 +52,9 @@ func (e *SyncTaskExecutor) StopWithin(timeout time.Duration) {
 	e.mu.Lock()
 	if !e.closed {
 		e.closed = true
+		if e.cancelRecovery != nil {
+			e.cancelRecovery()
+		}
 		if e.stopCh != nil {
 			close(e.stopCh)
 		}
@@ -367,5 +371,11 @@ func RegisterSyncHandlers(params SyncTaskParams) {
 	params.Executor.RegisterHandler(types.TypeWikiIngest, params.WikiIngest.Handle)
 	params.Executor.RegisterHandler(types.TypeWikiFinalize, params.WikiIngest.Handle)
 	params.Executor.RegisterHandler(types.TypeMemoryExtract, params.MemoryService.Handle)
+	e := params.Executor
+	e.mu.Lock()
+	if !e.closed && e.cancelRecovery == nil {
+		e.cancelRecovery = startGitRecovery(params.DataSourceService, &e.wg)
+	}
+	e.mu.Unlock()
 	logger.Infof(context.Background(), "[SyncTask] All task handlers registered (Lite mode, no Redis)")
 }

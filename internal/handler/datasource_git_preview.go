@@ -100,6 +100,26 @@ func (h *DataSourceHandler) GetGitTask(c *gin.Context) {
 	}
 	c.JSON(200, v)
 }
+func (h *DataSourceHandler) RetryGit(c *gin.Context) {
+	var req struct {
+		Ordinal    *int `json:"ordinal"`
+		Generation *int `json:"generation"`
+	}
+	if !gitBody(c, &req) {
+		return
+	}
+	if req.Ordinal == nil || req.Generation == nil || *req.Ordinal < 0 || *req.Generation <= 0 {
+		gitPreviewError(c, datasource.ErrInvalidConfig)
+		return
+	}
+	task, err := h.service.RetryGit(c.Request.Context(), c.Param("id"), c.Param("previewID"), *req.Ordinal, *req.Generation)
+	if err != nil {
+		gitPreviewError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, task)
+}
+
 func (h *DataSourceHandler) ConfirmGit(c *gin.Context) {
 	var req *struct {
 		ConfirmPublish bool `json:"confirm_publish"`

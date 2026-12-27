@@ -382,8 +382,8 @@ func TestGitPreviewQueuedRetry(t *testing.T) {
 func memberPreviewFixture(t *testing.T) (*DataSourceService, *sqliteDataSourceDeleteFixture, context.Context) {
 	t.Helper()
 	s, f, _, ctx := gitFixture(t)
-	require.NoError(t, f.db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP)`).Error)
-	require.NoError(t, f.db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp)`).Error)
+	require.NoError(t, f.db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP,parse_status text DEFAULT 'completed',pending_subtasks_count integer DEFAULT 0,enable_status text DEFAULT 'enabled')`).Error)
+	require.NoError(t, f.db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp,index_status text DEFAULT 'ready',is_enabled boolean DEFAULT true)`).Error)
 	require.NoError(t, f.db.AutoMigrate(&types.TenantMember{}))
 	require.NoError(t, f.db.Exec(`CREATE TABLE knowledge_bases(id text PRIMARY KEY,tenant_id bigint,deleted_at timestamp)`).Error)
 	require.NoError(t, f.db.Exec(`INSERT INTO knowledge_bases VALUES (?,1,NULL)`, f.ds.KnowledgeBaseID).Error)
@@ -578,7 +578,9 @@ func gitTestMigrations(t *testing.T) ([]byte, error) {
 	a, e := os.ReadFile("../../../migrations/sqlite/000062_git_preview.up.sql")
 	require.NoError(t, e)
 	b, e := os.ReadFile("../../../migrations/sqlite/000063_git_publications.up.sql")
-	return append(a, b...), e
+	require.NoError(t, e)
+	c, e := os.ReadFile("../../../migrations/sqlite/000064_git_recovery.up.sql")
+	return append(append(a, b...), c...), e
 }
 
 func TestGitPreviewPublicationIntent(t *testing.T) {
@@ -593,7 +595,7 @@ func TestGitPreviewPublicationIntent(t *testing.T) {
 	s.taskEnqueuer = syncScheduleRecorder{make(chan *asynq.Task, 1)}
 	task, err := s.PublishGit(ctx, f.ds.ID, p.ID, false)
 	require.NoError(t, err)
-	_, _, err = s.dsRepo.(gitExecutorStore).StartGitTask(ctx, task.ID, "queued", 0)
+	p, _, err = s.dsRepo.(gitExecutorStore).StartGitTask(ctx, task.ID, "queued", 0)
 	require.NoError(t, err)
 	store := f.dsRepo.(interfaces.GitPublicationRepository)
 	claim, err := store.ClaimGitPath(ctx, p, task.ID, "a.md")
@@ -624,8 +626,9 @@ func TestGitPreviewEditedChunk(t *testing.T) {
 	require.NoError(t, f.db.Exec(`INSERT INTO knowledges(id,tenant_id,knowledge_base_id,file_name,file_hash,channel,metadata) VALUES('doc',1,?,'a.md','hash','git_repo',?)`, f.ds.KnowledgeBaseID, string(metadata)).Error)
 	p, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
 	require.NoError(t, err)
-	require.Equal(t, types.GitUpdated, p.Changes[0].Kind)
-	require.NoError(t, f.db.Exec(`INSERT INTO chunks VALUES('c',1,?,'doc',1,NULL)`, f.ds.KnowledgeBaseID).Error)
+	require.Equal(t, types.GitConflict, p.Changes[0].Kind)
+	require.Equal(t, "target_unverified", p.Changes[0].Reason)
+	require.NoError(t, f.db.Exec(`INSERT INTO chunks(id,tenant_id,knowledge_base_id,knowledge_id,content_revision,deleted_at) VALUES('c',1,?,'doc',1,NULL)`, f.ds.KnowledgeBaseID).Error)
 	_, err = s.ConfirmGit(ctx, f.ds.ID, p.ID, false)
 	require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
 	p, err = s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
@@ -636,4 +639,84 @@ func TestGitPreviewEditedChunk(t *testing.T) {
 
 func TestGitNativeIdentity(t *testing.T) {
 	require.True(t, usesSourceIdentityDuplicateCheck(types.ConnectorTypeGitRepo))
+}
+
+func TestGitPreviewReconcile(t *testing.T) {
+	s, f, ctx := memberPreviewFixture(t)
+	installGitPreviewTables(t, f)
+	id, err := gitrepo.DocumentIdentity("gitea", "https://git.example.org/team/demo", "main", "a.md", previewBlob)
+	require.NoError(t, err)
+	hash := strings.Repeat("a", 32)
+	metadata, err := json.Marshal(map[string]string{"datasource_id": f.ds.ID, "external_id": id.ExternalID, "repo_url": id.RepoURL, "branch": "main", "path": "a.md", "blob_id": previewBlob, "published_sha": previewBlob, "source_url": id.SourceURL})
+	require.NoError(t, err)
+	kb := f.ds.KnowledgeBaseID
+	exec := func(sql string, args ...any) { t.Helper(); require.NoError(t, f.db.Exec(sql, args...).Error) }
+	exec(`INSERT INTO git_bindings VALUES(1,?,?, 'https://git.example.org/team/demo.git','main','a.md','doc',?,?,false,1)`, kb, f.ds.ID, previewBlob, types.GitProcessingVersion)
+	exec(`INSERT INTO git_publications(tenant_id,knowledge_base_id,external_id,data_source_id,repo_url,branch,path,knowledge_id,target_version,source_url,file_hash,published_sha,task_id,intent_sha,intent_blob,intent_hash,binding_version) VALUES(1,?,?,?,?,'main','a.md','doc','2026-01-01T00:00:00Z',?,?,?,'task','','','',0)`, kb, id.ExternalID, f.ds.ID, id.RepoURL, id.SourceURL, hash, previewBlob)
+	exec(`INSERT INTO knowledges(id,tenant_id,knowledge_base_id,file_name,file_hash,channel,metadata,updated_at) VALUES('doc',1,?,'a.md',?,'git_repo',?,'2026-01-01 00:00:00')`, kb, hash, string(metadata))
+	exec(`INSERT INTO chunks(id,tenant_id,knowledge_base_id,knowledge_id,content_revision) VALUES('c',1,?,'doc',0)`, kb)
+	head := previewBlob
+	cache := &previewCache{scan: func(rules *gitrepo.Rules) gitrepo.ManifestResult {
+		m := gitrepo.ManifestResult{SHA: head, Entries: []gitrepo.Entry{{Path: "a.md", BlobID: previewBlob, FileHash: hash}}}
+		if rules.Match("b.md") {
+			m.Entries = append(m.Entries, gitrepo.Entry{Path: "b.md", BlobID: previewBlob, FileHash: hash})
+		}
+		return m
+	}}
+	s.gitCache = cache
+	preview := func(rule string) *types.GitPreview {
+		t.Helper()
+		p, err := s.PreviewGit(ctx, f.ds.ID, []string{rule}, nil)
+		require.NoError(t, err)
+		return p
+	}
+	exec(`INSERT INTO knowledges(id,tenant_id,knowledge_base_id,file_name,channel,metadata) VALUES('other',1,?,'other.md','web','{"path":["other"]}')`, kb)
+	first := preview("a.md")
+	require.Equal(t, types.GitUnchanged, first.Changes[0].Kind)
+	expanded := preview("**")
+	require.Equal(t, first.SHA, expanded.SHA)
+	require.Equal(t, types.GitUnchanged, expanded.Changes[0].Kind)
+	require.Equal(t, types.GitAdded, expanded.Changes[1].Kind)
+	head = strings.Repeat("b", 40)
+	unrelated := preview("a.md")
+	require.NotEqual(t, first.SHA, unrelated.SHA)
+	require.Equal(t, types.GitUnchanged, unrelated.Changes[0].Kind)
+	exec(`UPDATE git_bindings SET processing_version='old'`)
+	require.Equal(t, "processing_changed", preview("a.md").Changes[0].Reason)
+	exec(`UPDATE git_bindings SET processing_version=?`, types.GitProcessingVersion)
+	exec(`UPDATE git_publications SET file_hash=?`, strings.Repeat("b", 32))
+	exec(`UPDATE knowledges SET file_hash=? WHERE id='doc'`, strings.Repeat("b", 32))
+	require.Equal(t, "target_unverified", preview("a.md").Changes[0].Reason)
+	exec(`UPDATE git_publications SET file_hash=?`, hash)
+	exec(`UPDATE knowledges SET file_hash=? WHERE id='doc'`, hash)
+	exec(`UPDATE chunks SET index_status='failed'`)
+	_, err = s.ConfirmGit(ctx, f.ds.ID, unrelated.ID, false)
+	require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
+	check := func(reason string) {
+		t.Helper()
+		c := preview("a.md").Changes[0]
+		require.Equal(t, types.GitConflict, c.Kind)
+		require.Equal(t, reason, c.Reason)
+	}
+	check("target_unhealthy")
+	exec(`UPDATE chunks SET index_status='ready',is_enabled=false`)
+	check("target_unhealthy")
+	exec(`UPDATE chunks SET is_enabled=true`)
+	exec(`UPDATE knowledges SET parse_status='failed'`)
+	check("target_unhealthy")
+	exec(`UPDATE knowledges SET parse_status='completed',enable_status='disabled'`)
+	check("target_unhealthy")
+	exec(`UPDATE knowledges SET enable_status='enabled'`)
+	exec(`DELETE FROM chunks`)
+	check("target_unhealthy")
+	exec(`UPDATE knowledges SET file_hash='edited'`)
+	check("manually_modified")
+	exec(`DELETE FROM knowledges`)
+	check("target_missing")
+	exec(`DELETE FROM git_publications`)
+	check("target_unverified")
+	cache.err = errors.New("offline")
+	p, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+	require.ErrorIs(t, err, cache.err)
+	require.Nil(t, p)
 }

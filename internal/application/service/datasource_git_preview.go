@@ -140,12 +140,7 @@ func loadGitManifestBindings(ctx context.Context, r GitBindingReader, ds *types.
 	if err != nil {
 		return nil, err
 	}
-	rules.PublishedPaths = make(map[string]bool, len(previous))
-	for _, b := range previous {
-		if b.Owned && (b.IntentID == "" || b.KnowledgeID != "") {
-			rules.PublishedPaths[b.Path] = true
-		}
-	}
+	rules.SetPublishedBindings(ds.ID, previous)
 	return previous, nil
 }
 
@@ -203,7 +198,7 @@ func (s *DataSourceService) computeGitPreview(ctx context.Context, id string, in
 		return nil, datasource.ErrInvalidConfig
 	}
 
-	docs, err := reader.ReadGitDocuments(ctx, ds.TenantID, ds.KnowledgeBaseID)
+	docs, err := reader.ReadGitDocuments(ctx, ds, previous)
 	if err != nil {
 		return nil, err
 	}
@@ -253,7 +248,13 @@ func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string
 		c := &preview.Changes[i]
 		if c.Kind != types.GitSkipped && c.Kind != types.GitConflict {
 			reason := gitrepo.Conflict(docs, ds.ID, gitrepo.ExternalID(repo, branch, c.Path), byPath[c.Path], *c)
-			if reason == "manual_name" && choices[c.Path] {
+			if old, ok := docs.Recoveries[c.Path]; ok && (reason == "existing_source" || reason == "target_unhealthy" || reason == "manually_modified") && !docs.Hashes[c.FileHash] && c.Kind != types.GitPendingDisable && len(c.FileHash) == 32 && len(c.BlobID) == 40 && (old.BlobID != c.BlobID || old.FileHash == c.FileHash) {
+				c.Kind = types.GitUpdated
+				if c.BindingVersion == 0 {
+					c.Kind = types.GitAdded
+				}
+				c.RecoveryTaskID = old.TaskID
+			} else if reason == "manual_name" && choices[c.Path] {
 				delete(choices, c.Path)
 				c.CreateSeparate = true
 			} else if reason != "" {
@@ -415,7 +416,7 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 	})
 	if task != nil {
 		if created && publish && task.Status == "queued" {
-			s.dispatchGit(ctx, task, false)
+			s.dispatchGit(task, false)
 		}
 		return task, nil
 	}
