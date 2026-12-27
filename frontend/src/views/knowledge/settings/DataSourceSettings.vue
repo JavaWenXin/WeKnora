@@ -14,6 +14,7 @@ import {
 import { humanizeCron, relativeTime } from '@/utils/cronHumanize'
 import DataSourceEditorDialog from './DataSourceEditorDialog.vue'
 import DataSourceGitPreview from './DataSourceGitPreview.vue'
+import { useGitSession } from './useGitSession'
 import DataSourceSyncLogs from './DataSourceSyncLogs.vue'
 import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -34,8 +35,12 @@ const loading = ref(false)
 const editorVisible = ref(false)
 const editingDs = ref<DataSource | null>(null)
 const previewId = ref('')
+const { available: gitAvailable, checkSession } = useGitSession()
+function openGitPreview(id: string) {
+  if (checkSession()) previewId.value = id
+}
 const previewSource = computed(() => dataSources.value.find(ds =>
-  ds.id === previewId.value && ds.type === 'git_repo' && ds.knowledge_base_id === props.kbId && canManageDataSource.value,
+  ds.id === previewId.value && ds.type === 'git_repo' && ds.knowledge_base_id === props.kbId && gitAvailable.value,
 ))
 watch(previewSource, source => {
   if (!source) previewId.value = ''
@@ -201,7 +206,7 @@ function onEditorSaved() {
 }
 
 onMounted(loadList)
-watch(() => props.kbId, () => {
+watch([() => props.kbId, () => authStore.currentUserId, () => authStore.effectiveTenantId], () => {
   previewId.value = ''
   dataSources.value = []
   stopPolling()
@@ -264,13 +269,13 @@ onBeforeUnmount(() => {
                         <t-icon name="edit" /> {{ t('datasource.edit') }}
                       </t-dropdown-item>
                       <t-dropdown-item
-                        v-if="canManageDataSource && ds.type === 'git_repo'"
-                        @click="previewId = ds.id"
+                        v-if="gitAvailable && ds.type === 'git_repo'"
+                        @click="openGitPreview(ds.id)"
                       >
                         <t-icon name="browse" /> {{ t('datasource.gitRepo.openPreview') }}
                       </t-dropdown-item>
                       <t-dropdown-item
-                        v-else-if="canManageDataSource"
+                        v-else-if="canManageDataSource && ds.type !== 'git_repo'"
                         :disabled="isSyncRunning(ds)"
                         @click="handleSync(ds)"
                       >

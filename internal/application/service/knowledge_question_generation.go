@@ -627,7 +627,7 @@ func (s *knowledgeService) RegenerateChunkQuestions(
 	if err := chunk.SetDocumentMetadata(meta); err != nil {
 		return nil, err
 	}
-	if err := s.chunkRepo.UpdateChunk(ctx, chunk); err != nil {
+	if err := s.chunkRepo.UpdateChunk(repository.WithManualChunkEdit(ctx, knowledge), chunk); err != nil {
 		return nil, err
 	}
 	if err := s.updateChunkVector(ctx, chunk.KnowledgeBaseID, []*types.Chunk{chunk}); err != nil {

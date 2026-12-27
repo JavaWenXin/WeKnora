@@ -167,6 +167,7 @@ func (order KnowledgeListSortOrder) Valid() bool {
 // It contains metadata about the knowledge source, its processing status,
 // and references to the physical file if applicable.
 type Knowledge struct {
+	CreationAttempt int `gorm:"-" json:"-"`
 	// Unique identifier of the knowledge
 	ID string `json:"id"                 gorm:"type:varchar(36);primaryKey" extensions:"x-agent=knowledge_id"`
 	// Workspace ID
@@ -407,6 +408,8 @@ func (k *Knowledge) ManualMetadata() (*ManualKnowledgeMetadata, error) {
 	}
 	return &metadata, nil
 }
+
+const GitManualDescriptionKey = "_git_manual_description"
 
 // KnowledgeTransferMetadataKey is reserved for server-owned transfer recovery state.
 const KnowledgeTransferMetadataKey = "_knowledge_transfer"

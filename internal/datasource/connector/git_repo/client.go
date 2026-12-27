@@ -26,7 +26,25 @@ const maxRefBytes = 8 << 20
 
 type gitTransport struct{ base http.RoundTripper }
 type transferKey struct{}
-type transferBudget struct{ remaining int64 }
+type transferBudget struct {
+	remaining int64
+	exceeded  bool
+}
+
+// go-git 会将响应解码错误转为字符串，需在读取时记录超限。
+type limitedPackBody struct {
+	io.ReadCloser
+	budget *transferBudget
+}
+
+func (b limitedPackBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	var limit *http.MaxBytesError
+	if errors.As(err, &limit) {
+		b.budget.exceeded = true
+	}
+	return n, err
+}
 
 func (g gitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	res, err := g.base.RoundTrip(req)
@@ -41,7 +59,7 @@ func (g gitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		res.Body = http.NoBody
 		res.ContentLength = 0
 	case req.Method == http.MethodPost && budget != nil:
-		res.Body = http.MaxBytesReader(nil, res.Body, budget.remaining)
+		res.Body = limitedPackBody{http.MaxBytesReader(nil, res.Body, budget.remaining), budget}
 	case req.Method == http.MethodGet && budget != nil:
 		defer res.Body.Close()
 		refs, err := io.ReadAll(http.MaxBytesReader(nil, res.Body, min(maxRefBytes, budget.remaining)))
@@ -129,8 +147,13 @@ func snapshotError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if budget, _ := ctx.Value(transferKey{}).(*transferBudget); budget != nil && budget.exceeded {
+		return errQuota
+	}
 	return gitError(err)
 }
+
+var errUnadvertisedCommit = errors.New("git commit unavailable")
 
 func fetchShallow(ctx context.Context, session transport.UploadPackSession, head plumbing.Hash) ([]byte, error) {
 	req := packp.NewUploadPackRequest()
@@ -141,6 +164,10 @@ func fetchShallow(ctx context.Context, session transport.UploadPackSession, head
 	}
 	res, err := session.UploadPack(ctx, req)
 	if err != nil {
+		// go-git v5 将 pktline.ErrorLine 格式化为文本，仅识别请求的对象。
+		if ctx.Err() == nil && err.Error() == "error decoding upload-pack response: upload-pack: not our ref "+head.String() {
+			return nil, errUnadvertisedCommit
+		}
 		return nil, snapshotError(ctx, err)
 	}
 	defer res.Close()

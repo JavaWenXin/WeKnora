@@ -459,22 +459,12 @@ func (s *DataSourceService) DeleteDataSource(ctx context.Context, id string) err
 	}
 
 	if existing.Type == types.ConnectorTypeGitRepo {
-		if err := s.checkGitUnlink(ctx, existing); err != nil {
-			return err
-		}
-	}
-	remove := func(ctx context.Context) error { return s.dsRepo.Delete(ctx, id) }
-	if existing.Type == types.ConnectorTypeGitRepo && s.gitCache != nil {
 		if existing.ID != id {
 			return datasource.ErrInvalidConfig
 		}
-		var cfg types.DataSourceConfig
-		if json.Unmarshal(existing.Config, &cfg) != nil {
-			return datasource.ErrInvalidConfig
-		}
-		err = s.gitCache.Unlink(ctx, existing.TenantID, existing.ID, &cfg, remove)
+		err = s.unlinkGitSource(ctx, existing)
 	} else {
-		err = remove(ctx)
+		err = s.dsRepo.Delete(ctx, id)
 	}
 	if err != nil {
 		logger.Errorf(ctx, "failed to delete data source: %v", err)
@@ -2021,6 +2011,9 @@ func (s *DataSourceService) validateDataSourceConfig(ctx context.Context, ds *ty
 //
 // Returns (isUpdate, error) — isUpdate is true when an existing item was replaced.
 func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource, item *types.FetchedItem, tagIDs []string) (bool, error) {
+	if ds.Type == types.ConnectorTypeGitRepo {
+		return false, datasource.ErrGitPreviewRequired
+	}
 	// Reject unsupported source files before replacing an existing document.
 	// Do not classify generic BadRequest errors: missing storage configuration
 	// also uses that type and must remain retryable.

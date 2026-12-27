@@ -416,3 +416,23 @@ func TestAutoTagHandleFeedsOCRChunksToClassifier(t *testing.T) {
 		"the placeholder itself is still part of the document")
 	assert.Equal(t, []string{"tag-a"}, fixture.repo.added)
 }
+
+func runGitAutoTag(t *testing.T, repo interfaces.KnowledgeRepository, kbID, id string) {
+	t.Helper()
+	f := newAutoTagFixture(t, `{"matches":[{"index":1,"confidence":0.9}]}`)
+	f.service.knowledgeRepo = repo
+	kb := f.service.kbService.(*autoTagKBService).kb
+	kb.ID, kb.TenantID = kbID, 1
+	skip := false
+	kb.AutoTagConfig.SkipIfTagged = &skip
+	payload, err := json.Marshal(types.KnowledgeAutoTagPayload{TenantID: 1, KnowledgeID: id, KnowledgeBaseID: kbID, Attempt: 1})
+	require.NoError(t, err)
+	require.NoError(t, f.service.Handle(t.Context(), asynq.NewTask(types.TypeKnowledgeAutoTag, payload)))
+	tags, err := repo.GetKnowledgeTags(t.Context(), []string{id})
+	require.NoError(t, err)
+	var ids []string
+	for _, tag := range tags[id] {
+		ids = append(ids, tag.ID)
+	}
+	require.Contains(t, ids, "tag-a")
+}

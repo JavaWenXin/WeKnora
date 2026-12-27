@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -18,6 +19,18 @@ func (r *knowledgeRepository) SetKnowledgeTags(
 	tagIDs []string,
 ) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 锁定父记录，避免标签写入与文档替换交错，即使此前没有标签关系。
+		var knowledge types.Knowledge
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,channel").
+			Where("id = ?", knowledgeID).Take(&knowledge).Error; err != nil {
+			return err
+		}
+		// 人工全量设置包括清空。原生打标只增量追加，不覆盖人工修改记录。
+		if knowledge.Channel == types.ConnectorTypeGitRepo {
+			if err := gitDocumentResult(tx, knowledgeID).UpdateColumn("tags_manually_edited", true).Error; err != nil {
+				return err
+			}
+		}
 		// Delete all existing tag relations for this knowledge
 		if err := tx.Where("knowledge_id = ?", knowledgeID).
 			Delete(&types.KnowledgeTagRelation{}).Error; err != nil {
@@ -77,19 +90,18 @@ func (r *knowledgeRepository) AddKnowledgeTagRelations(
 	}
 
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var knowledgeCount int64
-		if err := tx.Model(&types.Knowledge{}).
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").
 			Where("id = ? AND tenant_id = ? AND knowledge_base_id = ? AND deleted_at IS NULL", knowledgeID, tenantID, kbID).
 			Where("parse_status NOT IN ?", []string{
 				types.ParseStatusCancelled,
 				types.ParseStatusDeleting,
 				types.ParseStatusFailed,
 			}).
-			Count(&knowledgeCount).Error; err != nil {
+			Take(&types.Knowledge{}).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("knowledge %s does not belong to tenant %d and knowledge base %s", knowledgeID, tenantID, kbID)
+			}
 			return err
-		}
-		if knowledgeCount != 1 {
-			return fmt.Errorf("knowledge %s does not belong to tenant %d and knowledge base %s", knowledgeID, tenantID, kbID)
 		}
 
 		var tagCount int64

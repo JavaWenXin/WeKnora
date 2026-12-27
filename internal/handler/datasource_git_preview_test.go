@@ -46,6 +46,11 @@ func TestGitPreviewHTTP(t *testing.T) {
 	sql, err := os.ReadFile("../../migrations/sqlite/000062_git_preview.up.sql")
 	require.NoError(t, err)
 	require.NoError(t, db.Exec(string(sql)).Error)
+	sql, err = os.ReadFile("../../migrations/sqlite/000063_git_publications.up.sql")
+	require.NoError(t, err)
+	require.NoError(t, db.Exec(string(sql)).Error)
+	require.NoError(t, db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP)`).Error)
+	require.NoError(t, db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp)`).Error)
 	members := repository.NewTenantMemberRepository(db)
 	for _, user := range []string{"u", "other"} {
 		require.NoError(t, members.Create(t.Context(), &types.TenantMember{TenantID: 1, UserID: user, Role: types.TenantRoleAdmin}))
@@ -62,6 +67,8 @@ func TestGitPreviewHTTP(t *testing.T) {
 	r.POST(base, h.PreviewGit)
 	r.GET(base+"/:previewID", h.GetGitPreview)
 	r.POST(base+"/:previewID/confirm", h.ConfirmGit)
+	r.GET(base+"/:previewID/task", h.GetGitTask)
+	r.GET("/datasource/:id/git/tasks/latest", h.GetGitTask)
 	r.POST("/datasource/:id/sync", h.ManualSync)
 	caller := types.Caller{TenantID: 1, UserID: "u", Role: types.TenantRoleAdmin}
 	call := func(method, path, body string, status int) string {
@@ -104,7 +111,19 @@ func TestGitPreviewHTTP(t *testing.T) {
 	require.Contains(t, first.Body.String(), `"status":"pending"`)
 	require.JSONEq(t, first.Body.String(), second.Body.String())
 	require.JSONEq(t, first.Body.String(), call("POST", path+"/confirm", `{}`, 200))
+	require.JSONEq(t, first.Body.String(), call("POST", path+"/confirm", `{"confirm_publish":true}`, 200))
+	require.NoError(t, db.Exec(`INSERT INTO knowledges(id,tenant_id,knowledge_base_id,file_name,file_hash,channel,metadata,deleted_at) VALUES('manual',1,'kb','a.md','abc','web','{}',NULL)`).Error)
+	require.Contains(t, call("POST", "/git/previews", `{"include":["**"],"create_separate":["a.md"]}`, 200), `"create_separate":true`)
+	call("POST", "/git/previews", `{"include":["**"],"create_separate":["b.md"]}`, 400)
+	require.Contains(t, call("GET", path+"/task", "", 200), `"status":"pending"`)
+	call("GET", "/git/tasks/latest", "", 404)
+	var fresh types.GitPreview
+	require.NoError(t, json.Unmarshal([]byte(call("POST", "/git/previews", `{"include":["**"]}`, 200)), &fresh))
+	require.Contains(t, call("POST", "/git/previews/"+fresh.ID+"/confirm", `{"confirm_publish":true}`, 200), `"status":"failed"`)
+	require.Contains(t, call("GET", "/git/tasks/latest?page=2&page_size=1", "", 200), `"reason":"enqueue_failed"`)
 	caller.UserID = "other"
+	call("GET", "/git/tasks/latest", "", 404)
+	call("GET", path+"/task", "", 404)
 	call("GET", path, "", 404)
 	call("POST", path+"/confirm", `{}`, 404)
 	caller.UserID = "u"

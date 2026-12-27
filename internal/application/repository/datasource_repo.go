@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // DataSourceRepository provides data access for data sources
@@ -154,10 +156,66 @@ func (r *DataSourceRepository) Delete(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("id is empty")
 	}
-	if err := r.db.WithContext(ctx).
-		Where("id = ?", id).
-		Delete(&types.DataSource{}).Error; err != nil {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := gitWriteLock(tx, id); err != nil {
+			return err
+		}
+		var ds types.DataSource
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND deleted_at IS NULL", id).Take(&ds).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return softDeleteSource(tx, &ds)
+	})
+}
+
+func (r *DataSourceRepository) DeleteGitSource(ctx context.Context, expected *types.DataSource, cleanup func() error) error {
+	caller := types.CallerFromContext(ctx)
+	if expected == nil || caller.TenantID != expected.TenantID || caller.UserID == "" || !caller.Role.HasPermission(types.TenantRoleAdmin) || cleanup == nil {
+		return datasource.ErrDataSourceNotFound
+	}
+	if err := types.AuthorizeTenantAPIKeyKnowledgeBases(ctx, expected.KnowledgeBaseID); err != nil {
 		return err
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		ds, err := lockGitPublication(tx, expected.TenantID, expected.KnowledgeBaseID, expected.ID)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(ds.Config, expected.Config) {
+			return datasource.ErrInvalidConfig
+		}
+		if err := lockGitPreviewMember(ctx, tx, &types.GitPreview{TenantID: ds.TenantID, UserID: caller.UserID}); err != nil {
+			return err
+		}
+		if err := softDeleteSource(tx, ds); err != nil {
+			return err
+		}
+		return cleanup()
+	})
+}
+
+func softDeleteSource(tx *gorm.DB, ds *types.DataSource) error {
+	if ds.Type == types.ConnectorTypeGitRepo {
+		for _, table := range []string{"git_bindings", "git_publications"} {
+			var n int64
+			if err := tx.Table(table).Where("tenant_id=? AND knowledge_base_id=? AND data_source_id=?", ds.TenantID, ds.KnowledgeBaseID, ds.ID).Count(&n).Error; err != nil {
+				return err
+			}
+			if n != 0 {
+				return types.ErrGitSourceOccupied
+			}
+		}
+	}
+	result := tx.Where("id=? AND tenant_id=?", ds.ID, ds.TenantID).Delete(&types.DataSource{})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return datasource.ErrDataSourceNotFound
 	}
 	return nil
 }

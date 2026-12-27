@@ -1,9 +1,16 @@
 package service
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/hibiken/asynq"
+	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCutLogPreviewCutsOnRuneBoundary(t *testing.T) {
@@ -29,4 +36,27 @@ func TestCutLogPreviewKeepsShortAndASCIIText(t *testing.T) {
 	if got, want := cutLogPreview(strings.Repeat("a", 250), 200), strings.Repeat("a", 200)+"..."; got != want {
 		t.Fatalf("len(preview) = %d, want %d", len(got), len(want))
 	}
+}
+
+func TestGitProcessChunksLogs(t *testing.T) {
+	ctx, logs := captureServiceLogs(t)
+	logger.GetLogger(ctx).Logger.SetLevel(logrus.DebugLevel)
+	ctx, svc, kb, k, chunks, _, _ := chunkIndexWindowFixture(ctx, 1)
+	k.Channel = types.ConnectorTypeGitRepo
+	chunks[0].Content = "synthetic-private-body"
+	chunks[0].Images = []types.ParsedImage{{URL: "https://example.invalid/?token=synthetic-private-token", OriginalURL: "synthetic-private-origin", Caption: "synthetic-private-caption", OCRText: "synthetic-private-ocr"}}
+	require.NoError(t, svc.processChunks(ctx, kb, k, chunks))
+	require.Contains(t, logs.String(), k.ID)
+	require.NotContains(t, logs.String(), "synthetic-private")
+}
+
+func TestGitImageWorkerLogs(t *testing.T) {
+	ctx, logs := captureServiceLogs(t)
+	logger.GetLogger(ctx).Logger.SetLevel(logrus.DebugLevel)
+	raw, err := json.Marshal(types.ImageMultimodalPayload{ChunkID: "chunk-id", PendingOpID: 1, ImageURL: "https://example.invalid/?token=synthetic-private"})
+	require.NoError(t, err)
+	err = (&ImageMultimodalService{}).Handle(ctx, asynq.NewTask(types.TypeImageMultimodal, raw))
+	require.ErrorContains(t, err, "missing image task store")
+	require.Contains(t, logs.String(), "chunk-id")
+	require.NotContains(t, logs.String(), "synthetic-private")
 }

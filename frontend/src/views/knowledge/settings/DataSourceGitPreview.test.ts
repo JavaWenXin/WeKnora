@@ -5,7 +5,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
-import { createRenderer, h, nextTick, ref } from 'vue'
+import { createRenderer, h, nextTick, reactive, ref } from 'vue'
 
 function compile(filename: string) {
   const { descriptor } = parse(readFileSync(new URL(filename, import.meta.url), 'utf8'), { filename })
@@ -25,22 +25,45 @@ function preview(id: string) {
 }
 
 
-function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { admin: boolean }) {
+function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { admin: boolean; userId?: string; tenantId?: string }) {
   const exports: any = {}
+  const storage = new Map([
+    ['weknora_token', 'active'], ['weknora_user', JSON.stringify({ id: settings?.userId ?? 'u' })],
+    ['weknora_tenant', JSON.stringify({ id: settings?.tenantId ?? 1 })],
+    ['weknora_memberships', JSON.stringify([{ tenant_id: settings?.tenantId ?? 1, role: 'admin' }])],
+  ])
+  const window = new EventTarget()
+  function changeStorage(key: string | null, value: string | null, notify = true) {
+    if (!key) storage.clear()
+    else if (value === null) storage.delete(key)
+    else storage.set(key, value)
+    if (notify) window.dispatchEvent(Object.assign(new Event('storage'), { key, newValue: value }))
+  }
   const dependencies: Record<string, unknown> = {
     vue: createRequire(import.meta.url)('vue'),
     'vue-i18n': { useI18n: () => ({ t: (key: string) => key }) },
-    '@/api/datasource': api,
-    '@/stores/auth': { useAuthStore: () => ({ hasRole: () => settings?.admin }) },
+    '@/api/datasource': { getLatestGitTask: async () => { throw { $httpStatus: 404 } }, ...api },
+    '@/stores/auth': { useAuthStore: () => ({
+      token: 'active',
+      hasRole: () => settings?.admin ?? true,
+      get currentUserId() { return settings?.userId ?? 'u' },
+      get effectiveTenantId() { return settings?.tenantId ?? 1 },
+    }) },
     '@/utils/assistantDataChange': { useAssistantDataChange: () => {} },
     '@/utils/cronHumanize': { humanizeCron: () => '', relativeTime: () => '' },
     '@/composables/useConnectorLabel': { useConnectorLabel: () => ({ connectorLabel: String }) },
     'tdesign-vue-next': { MessagePlugin: { info: () => {} } },
   }
-  runInNewContext(settings ? compile('DataSourceSettings.vue') : compiled, {
-    exports, require: (key: string) => key.endsWith('.vue') ? key : dependencies[key],
-    setTimeout, clearTimeout, Date, console,
-  })
+  const globals = {
+    atob, require: (key: string) => key.endsWith('.vue') ? key : dependencies[key],
+    setTimeout, clearTimeout, Date, URL, console, window, localStorage: { getItem: (key: string) => storage.get(key) ?? null },
+  }
+  const session = ts.transpileModule(readFileSync(new URL('./useGitSession.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  dependencies['./useGitSession'] = {}
+  runInNewContext(session, { ...globals, exports: dependencies['./useGitSession'] })
+  runInNewContext(settings ? compile('DataSourceSettings.vue') : compiled, { ...globals, exports })
   const node = (tag: string, text = ''): any => ({ tag, text, children: [], props: {} })
   const renderer = createRenderer<any, any>({
     createElement: tag => node(tag), createText: text => node('text', text), createComment: () => node('comment'),
@@ -67,7 +90,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
   const control = (tag: string, index = 0) => flatten(root).filter(el => el.tag === tag)[index]?.props
   const edit = (value: string, index = 0) => control('t-textarea', index)['onUpdate:modelValue'](value)
   const click = (index = 0) => control('t-button', index).onClick()
-  return { source, control, edit, click, text: () => flatten(root).map(el => el.text).join(' ') }
+  return { changeStorage, source, control, edit, click, text: () => flatten(root).map(el => el.text).join(' ') }
 }
 
 test('edited rules invalidate the earlier request even when it finishes last', async t => {
@@ -158,25 +181,20 @@ test('pending disable requires separate consent, guards duplicate clicks and sho
   assert.match(ui.text(), /task-1/)
   assert.match(ui.text(), /pendingTask/)
   assert.equal(ui.control('t-button', 1), undefined)
-  assert.deepEqual(calls, [['s', 'p', true]])
+  assert.deepEqual(calls, [['s', 'p', true, true]])
 })
 
-test('editing a rule discards consent and the previous confirmation response', async t => {
-  const task = deferred<unknown>()
-  const ui = mount(t, { previewGit: removal, confirmGit: () => task.promise })
+test('editing a rule before confirmation discards consent and requires a fresh preview', async t => {
+  const ui = mount(t, { previewGit: removal })
   ui.edit('docs/**')
   await ui.click()
   await nextTick()
   ui.control('t-checkbox')['onUpdate:modelValue'](true)
-  const pending = ui.click(1)
   ui.edit('tmp/**', 1)
   await nextTick()
   assert.doesNotMatch(ui.text(), /sha-p/)
   await ui.click()
-  task.resolve({ id: 'task-old', preview_id: 'p', status: 'pending' })
-  await pending
   await nextTick()
-  assert.doesNotMatch(ui.text(), /task-old/)
   assert.equal(ui.control('t-checkbox').modelValue, false)
   assert.equal(ui.control('t-button', 1).disabled, true)
 })
@@ -223,7 +241,7 @@ for (const status of [403, 404, 409]) {
     await nextTick()
     await ui.click(1)
     await nextTick()
-    assert.deepEqual(calls, [['s', 'p', false]])
+    assert.deepEqual(calls, [['s', 'p', false, true]])
     assert.doesNotMatch(ui.text(), /sha-p/)
     assert.match(ui.text(), /invalidPreview|unavailable/)
   })
@@ -285,7 +303,7 @@ test('a lost confirmation response remains retryable after paging a consumed pre
   assert.equal(ui.control('t-button').disabled, true)
   await ui.click(1)
   await nextTick()
-  assert.deepEqual(calls, [['s', 'p', true], ['s', 'p', true]])
+  assert.deepEqual(calls, [['s', 'p', true, true], ['s', 'p', true, true]])
   assert.equal(create.mock.callCount(), 1)
   assert.match(ui.text(), /original-task/)
   assert.doesNotMatch(ui.text(), /confirmationUnknown/)
@@ -313,7 +331,7 @@ test('an unknown confirmation can retrieve an existing task after local expiry',
   assert.equal(ui.control('t-button', 1).disabled, false)
   await ui.click(1)
   await nextTick()
-  assert.deepEqual(calls, [['s', 'p', false], ['s', 'p', false]])
+  assert.deepEqual(calls, [['s', 'p', false, true], ['s', 'p', false, true]])
   assert.match(ui.text(), /recovered-task/)
 })
 
@@ -335,7 +353,7 @@ for (const change of ['rules', 'source']) {
     await nextTick()
     assert.doesNotMatch(ui.text(), /confirmationUnknown|retryConfirmation|sha-p/)
     assert.equal(ui.control('t-button', 1), undefined)
-    assert.deepEqual(calls, [['s', 'p', false]])
+    assert.deepEqual(calls, [['s', 'p', false, true]])
   })
 }
 
@@ -361,3 +379,343 @@ test('blank rule entries block preview and an empty exclude list is optional', a
   assert.deepEqual(calls, [[]])
   assert.doesNotMatch(ui.text(), /emptyRule/)
 })
+
+test('only a manual name conflict allows separate creation and requires a new explicit confirmation', async t => {
+  const previews: unknown[][] = []
+  const confirmations: unknown[][] = []
+  const ui = mount(t, {
+    previewGit: (...args: unknown[]) => {
+      previews.push(args)
+      return previews.length === 1 ? { ...preview('p'), changes: [
+        { path: 'a.md', kind: 'conflict', reason: 'manual_name' },
+        { path: 'b.md', kind: 'conflict', reason: 'manual_copy' },
+      ] } : { ...preview('new'), changes: [{ path: 'a.md', kind: 'added', create_separate: true }] }
+    },
+    confirmGit: (...args: unknown[]) => { confirmations.push(args); return { id: 'old', preview_id: 'new', status: 'pending' } },
+  })
+  ui.edit('**')
+  await ui.click()
+  await nextTick()
+  assert.match(ui.text(), /createSeparate/)
+  assert.equal(ui.control('t-button', 3), undefined)
+  await ui.click(1)
+  await nextTick()
+  assert.deepEqual(JSON.parse(JSON.stringify(previews[1])), ['s', ['**'], [], ['a.md']])
+  assert.match(ui.text(), /sha-new/)
+  assert.match(ui.text(), /separateSelected/)
+  assert.equal(confirmations.length, 0)
+  await ui.click(1)
+  await nextTick()
+  assert.deepEqual(confirmations, [['s', 'new', false, true]])
+  assert.match(ui.text(), /pendingTask/)
+})
+
+function taskPage(status: string, page = 1) {
+  return { id: 'task-id', preview_id: 'p', status, sha: 'current-sha', total: 2, page, page_size: 1,
+    results: [{ path: `page-${page}.md`, kind: 'added', status: 'queued' }] }
+}
+
+const flush = () => new Promise(resolve => setImmediate(resolve))
+
+test('latest task resumes by preview, polls the selected page and stops at completion with per-page counts', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const pages: unknown[][] = []
+  const ui = mount(t, {
+    getLatestGitTask: () => taskPage('queued'),
+    getGitTask: (...args: unknown[]) => {
+      pages.push(args)
+      return pages.length === 1 ? taskPage('running', 2) : { ...taskPage('completed', 2), results: [
+        { path: 'blocked.md', kind: 'updated', status: 'skipped', reason: 'manually_modified' },
+      ] }
+    },
+  })
+  await flush()
+  assert.match(ui.text(), /queued/)
+  await ui.control('t-pagination').onCurrentChange(2)
+  await flush()
+  assert.match(ui.text(), /running/)
+  assert.doesNotMatch(ui.text(), /page-1/)
+  t.mock.timers.tick(5000)
+  await flush()
+  assert.match(ui.text(), /taskCompleted/)
+  assert.match(ui.text(), /completed 0/)
+  assert.match(ui.text(), /conflict 1/)
+  assert.match(ui.text(), /manually_modified/)
+  t.mock.timers.tick(10000)
+  await flush()
+  assert.deepEqual(pages, [['s', 'p', 2], ['s', 'p', 2]])
+})
+
+test('published links use the historical SHA and reject unsafe sources', async t => {
+  const url = 'https://git.example.org/org/docs/-/blob/old/a.md'
+  const ui = mount(t, { getLatestGitTask: () => ({ ...taskPage('partial'), results: [
+    { path: 'a.md', status: 'skipped', kind: 'unchanged', knowledge_id: 'doc-1', published_sha: 'old', source_url: url },
+    ...['javascript:alert(1)', 'http://unsafe', 'https://user:password@unsafe/', '//unsafe', 'https://unsafe/?token=secret'].map(
+      (source_url, i) => ({ path: `${i}.md`, status: 'uncertain', kind: 'updated', published_sha: 'old', source_url })),
+  ] }) })
+  await flush()
+  assert.match(ui.text(), /doc-1/)
+  assert.match(ui.text(), /old/)
+  assert.match(ui.text(), /uncertain/)
+  assert.match(ui.text(), /taskFailed 5/)
+  assert.equal(ui.control('a').href, url)
+  assert.equal(ui.control('a').rel, 'noopener noreferrer')
+  assert.equal(ui.control('a', 1), undefined)
+  assert.doesNotMatch(ui.text(), /unsafe|secret/)
+})
+
+test('confirmation fetches the exact task and access loss clears its paths, preview and timers', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const calls: unknown[][] = []
+  const ui = mount(t, { previewGit: () => preview('p'), confirmGit: () => taskPage('queued'),
+    getGitTask: (...args: unknown[]) => {
+      calls.push(args)
+      if (calls.length > 1) throw { $httpStatus: 403 }
+      return taskPage('processing')
+    },
+  })
+  ui.edit('**')
+  await ui.click()
+  await nextTick()
+  await ui.click(1)
+  await flush()
+  assert.match(ui.text(), /page-1/)
+  t.mock.timers.tick(5000)
+  await flush()
+  assert.match(ui.text(), /unavailable/)
+  assert.doesNotMatch(ui.text(), /task-id|page-1|sha-p/)
+  assert.equal(ui.control('t-textarea').modelValue, '')
+  t.mock.timers.tick(5000)
+  await flush()
+  assert.deepEqual(calls, [['s', 'p', 1], ['s', 'p', 1]])
+})
+
+test('a late latest response cannot restore data after switching source', async t => {
+  const old = deferred<unknown>()
+  const ui = mount(t, { getLatestGitTask: (id: string) => id === 's' ? old.promise : Promise.reject({ $httpStatus: 404 }) })
+  ui.source.value = 'other'
+  await flush()
+  old.resolve(taskPage('running'))
+  await flush()
+  assert.doesNotMatch(ui.text(), /task-id|page-1|unavailable/)
+})
+
+test('Git publication states and decisions have labels in all six locales', async () => {
+  for (const locale of ['zh-CN', 'zh-TW', 'en-US', 'ja-JP', 'ko-KR', 'ru-RU']) {
+    const { default: messages } = await import(`../../../i18n/locales/${locale}/datasource.ts`)
+    const labels = messages.datasource.gitRepo
+    for (const key of ['queued', 'running', 'processing', 'submitted', 'completed', 'partial', 'taskFailed', 'uncertain',
+      'manual_copy', 'manual_name', 'existing_source', 'publication_in_progress', 'createSeparate', 'separateSelected',
+      'knowledge_base_invalid', 'result_not_saved', 'pageCounts', 'source', 'reloadTask', 'documentId', 'taskCompleted']) assert.ok(labels[key], `${locale} ${key}`)
+    assert.match(labels.confirmRemoval, /\{count\}/)
+  }
+})
+
+for (const change of ['admin', 'userId', 'tenantId'] as const) {
+  test(`open Git drawer closes when ${change} changes`, async t => {
+    const auth = reactive({ admin: true, userId: 'u', tenantId: 'tenant' })
+    const ui = mount(t, {
+      listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'active', knowledge_base_id: 's' }],
+    }, auth)
+    await flush()
+    ui.control('t-dropdown-item', 1).onClick()
+    await nextTick()
+    assert.ok(ui.control('./DataSourceGitPreview.vue'))
+    if (change === 'admin') auth.admin = false
+    else auth[change] = 'other'
+    await flush()
+    assert.equal(ui.control('./DataSourceGitPreview.vue'), undefined)
+  })
+}
+
+test('retrying a failed result query does not resubmit publication', async t => {
+  const confirmGit = t.mock.fn(() => taskPage('failed'))
+  let queries = 0
+  const ui = mount(t, { previewGit: () => preview('p'), confirmGit,
+    getGitTask: () => {
+      if (!queries++) throw { $httpStatus: 503 }
+      return { ...taskPage('failed'), results: [{ path: 'failed.md', kind: 'added', status: 'failed', reason: 'enqueue_failed' }] }
+    },
+  })
+  ui.edit('**')
+  await ui.click()
+  await nextTick()
+  await ui.click(1)
+  await flush()
+  assert.match(ui.text(), /reloadTask/)
+  await ui.click(1)
+  await flush()
+  assert.match(ui.text(), /enqueue_failed/)
+  assert.equal(confirmGit.mock.callCount(), 1)
+})
+
+for (const [key, value] of [
+  ['weknora_token', null], ['weknora_token', 'other'], ['weknora_user', '{"id":"other"}'], ['weknora_selected_tenant_id', '2'],
+  ['weknora_tenant', '{"id":2}'], ['weknora_memberships', '[{"tenant_id":1,"role":"viewer"}]'], [null, null],
+] as const) {
+  test(`cross-tab ${key} removes terminal details and prevents opening with stale Pinia state`, async t => {
+    const settings = mount(t, {
+      listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'active', knowledge_base_id: 's' }],
+    }, { admin: true })
+    const ui = mount(t, { getLatestGitTask: () => taskPage('completed') })
+    await flush()
+    const open = settings.control('t-dropdown-item', 1).onClick
+    open()
+    await nextTick()
+    assert.ok(settings.control('./DataSourceGitPreview.vue'))
+    assert.match(ui.text(), /page-1/)
+    settings.changeStorage(key, value)
+    ui.changeStorage(key, value)
+    await nextTick()
+    open()
+    await nextTick()
+    assert.doesNotMatch(settings.text(), /openPreview|syncNow/)
+    assert.equal(settings.control('./DataSourceGitPreview.vue'), undefined)
+    assert.doesNotMatch(ui.text(), /task-id|page-1/)
+  })
+}
+
+test('identity changes before the storage event block confirmation and delayed responses', async t => {
+  const confirmGit = t.mock.fn()
+  const ui = mount(t, { previewGit: () => preview('p'), confirmGit })
+  ui.edit('**')
+  await ui.click()
+  await nextTick()
+  ui.changeStorage('weknora_selected_tenant_id', '2', false)
+  await ui.click(1)
+  await nextTick()
+  assert.equal(confirmGit.mock.callCount(), 0)
+  assert.doesNotMatch(ui.text(), /sha-p/)
+  const late = deferred<unknown>()
+  const pending = mount(t, { getLatestGitTask: () => late.promise })
+  pending.changeStorage('weknora_user', '{"id":"other"}', false)
+  late.resolve(taskPage('completed'))
+  await flush()
+  assert.doesNotMatch(pending.text(), /task-id|page-1/)
+})
+
+test('editing rules keeps a confirmed task polling and shows publication failure causes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let calls = 0
+  const ui = mount(t, {
+    previewGit: () => preview('p'), confirmGit: () => taskPage('queued'),
+    getGitTask: () => ++calls === 1 ? taskPage('processing') : { ...taskPage('failed'), results: [
+      { path: 'a.md', kind: 'added', status: 'failed', reason: 'knowledge_base_invalid' },
+      { path: 'b.md', kind: 'updated', status: 'failed', reason: 'result_not_saved' },
+    ] },
+  })
+  ui.edit('**')
+  await ui.click()
+  await nextTick()
+  await ui.click(1)
+  await flush()
+  ui.edit('docs/**')
+  ui.edit('tmp/**', 1)
+  await nextTick()
+  assert.match(ui.text(), /page-1/)
+  t.mock.timers.tick(5000)
+  await flush()
+  assert.match(ui.text(), /knowledge_base_invalid/)
+  assert.match(ui.text(), /result_not_saved/)
+  assert.equal(calls, 2)
+})
+
+test('same-user token refresh preserves the task and a different user token clears it', async t => {
+  const ui = mount(t, { getLatestGitTask: () => taskPage('completed') })
+  const token = (user_id: string) => `header.${Buffer.from(JSON.stringify({ user_id, tenant_id: 1 })).toString('base64url')}.signature`
+  await flush()
+  ui.changeStorage('weknora_token', token('u'))
+  await nextTick()
+  assert.match(ui.text(), /page-1/)
+  ui.changeStorage('weknora_token', token('other'))
+  await nextTick()
+  assert.doesNotMatch(ui.text(), /task-id|page-1/)
+})
+
+test('a confirmation returning after a cross-tab logout cannot start polling', async t => {
+  const late = deferred<unknown>()
+  const getGitTask = t.mock.fn()
+  const ui = mount(t, { previewGit: () => preview('p'), confirmGit: () => late.promise, getGitTask })
+  ui.edit('**')
+  await ui.click()
+  await nextTick()
+  const request = ui.click(1)
+  ui.changeStorage('weknora_token', null)
+  late.resolve(taskPage('running'))
+  await request
+  await nextTick()
+  assert.equal(getGitTask.mock.callCount(), 0)
+  assert.doesNotMatch(ui.text(), /task-id|page-1|sha-p/)
+})
+
+test('a new preview and the previous task use independent request lifetimes', async t => {
+  const late = deferred<unknown>()
+  const ui = mount(t, { getLatestGitTask: () => late.promise, previewGit: () => preview('new') })
+  ui.edit('**')
+  await ui.click()
+  late.resolve(taskPage('completed'))
+  await flush()
+  assert.match(ui.text(), /sha-new/)
+  assert.match(ui.text(), /page-1/)
+  assert.equal(ui.control('t-button', 1).disabled, false)
+  ui.edit('new/**')
+  await nextTick()
+  assert.doesNotMatch(ui.text(), /sha-new/)
+  assert.match(ui.text(), /page-1/)
+})
+
+for (const lost of [false, true]) {
+  test(`confirmation of B survives attempted edits while A is polling (lost response=${lost})`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const confirmation = deferred<void>()
+    const calls: unknown[][] = []
+    const pages: string[] = []
+    const running = (id: string) => ({ ...taskPage('running'), id: `task-${id}`, preview_id: id })
+    const ui = mount(t, {
+      getLatestGitTask: () => running('A'),
+      getGitTask: (_source: string, id: string) => { pages.push(id); return running(id) },
+      previewGit: () => ({ ...removal(), id: 'B' }),
+      confirmGit: async (...args: unknown[]) => {
+        calls.push(args)
+        await confirmation.promise
+        if (lost && calls.length === 1) throw { $httpStatus: 504 }
+        return running('B')
+      },
+    })
+    await flush()
+    ui.edit('docs/**')
+    await ui.click()
+    await nextTick()
+    ui.control('t-checkbox')['onUpdate:modelValue'](true)
+    const pending = ui.click(1)
+    ui.edit('other/**')
+    ui.edit('tmp/**', 1)
+    await nextTick()
+    assert.equal(ui.control('t-textarea').disabled, true)
+    assert.equal(ui.control('t-textarea', 1).disabled, true)
+    assert.equal(ui.control('t-textarea').modelValue, 'docs/**')
+    assert.equal(ui.control('t-textarea', 1).modelValue, '')
+    assert.equal(ui.control('t-button').disabled, true)
+    assert.match(ui.text(), /task-A/)
+    t.mock.timers.tick(3000)
+    await flush()
+    confirmation.resolve()
+    await pending
+    await flush()
+    if (lost) {
+      assert.match(ui.text(), /retryConfirmation/)
+      assert.match(ui.text(), /task-A/)
+      await ui.click(1)
+      await flush()
+    }
+    assert.equal(calls.length, lost ? 2 : 1)
+    for (const args of calls) assert.deepEqual(args, ['s', 'B', true, true])
+    assert.match(ui.text(), /task-B/)
+    assert.doesNotMatch(ui.text(), /task-A/)
+    assert.equal(ui.control('t-textarea').disabled, false)
+    ui.edit('after/**')
+    t.mock.timers.tick(3000)
+    await flush()
+    assert.deepEqual(pages, ['A', 'B', 'B'])
+  })
+}

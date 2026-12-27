@@ -156,7 +156,7 @@ func (r *ImageResolver) ResolveAndStore(
 		defer cancel()
 		for _, image := range inlineImages {
 			if deleteErr := fileSvc.DeleteFile(rollbackCtx, image.ServingURL); deleteErr != nil {
-				log.Printf("WARN: failed to rollback inline image %s: %v", image.ServingURL, deleteErr)
+				log.Printf("WARN: failed to rollback inline image: %T", deleteErr)
 			}
 		}
 	}()
@@ -314,7 +314,7 @@ func (r *ImageResolver) saveReferencedImage(
 	fileName := uuid.New().String() + ext
 	servingURL, saveErr := fileSvc.SaveBytes(ctx, ref.ImageData, tenantID, fileName, false)
 	if saveErr != nil {
-		log.Printf("WARN: failed to save image %s: %v", refPath, saveErr)
+		log.Printf("WARN: failed to save image: %T", saveErr)
 		return StoredImage{}, false
 	}
 
@@ -1874,7 +1874,7 @@ func resolveRemoteImagePass(
 			if errors.Is(err, errRemoteImageIsIcon) {
 				stats.iconSkips++
 			} else {
-				log.Printf("WARN: skipped %s remote image %s: %v", spec.Syntax, imgURL, err)
+				log.Printf("WARN: skipped %s remote image: %T", spec.Syntax, err)
 			}
 			continue
 		}

@@ -9,7 +9,10 @@ import (
 
 // DataSourceService defines the interface for data source management operations
 type DataSourceService interface {
-	PreviewGit(ctx context.Context, id string, include, exclude []string) (*types.GitPreview, error)
+	PublishGit(context.Context, string, string, bool) (*types.GitPreviewTask, error)
+	GetGitTask(context.Context, string, string, int, int) (*types.GitTaskView, error)
+	ProcessGitPublication(context.Context, *asynq.Task) error
+	PreviewGit(ctx context.Context, id string, include, exclude []string, createSeparate ...string) (*types.GitPreview, error)
 	GetGitPreview(ctx context.Context, id, previewID string) (*types.GitPreview, error)
 	ConfirmGit(ctx context.Context, id, previewID string, confirmRemoval bool) (*types.GitPreviewTask, error)
 	// CreateDataSource creates a new data source configuration
@@ -91,12 +94,23 @@ type DataSourceService interface {
 	ProcessSync(ctx context.Context, task *asynq.Task) error
 }
 
+type GitUnlinkRepository interface {
+	DeleteGitSource(ctx context.Context, expected *types.DataSource, cleanup func() error) error
+}
+
+type GitPublicationRepository interface {
+	ClaimGitPath(ctx context.Context, scope *types.GitPreview, taskID, name string) (*types.GitClaim, error)
+	CompleteGitPath(ctx context.Context, claim types.GitClaim, knowledgeID string) error
+	AbortGitPath(ctx context.Context, claim types.GitClaim) error
+}
+
 type GitPreviewRepository interface {
+	ReadGitDocuments(ctx context.Context, tenant uint64, kb string) (types.GitDocuments, error)
 	CheckGitPreviewMember(ctx context.Context, tenant uint64, user string) error
 	ReadGitBindings(ctx context.Context, tenant uint64, kb, source string) ([]types.GitBinding, error)
 	SaveGitPreview(ctx context.Context, p *types.GitPreview) error
 	LoadGitPreview(ctx context.Context, scope *types.GitPreview) (*types.GitPreview, *types.GitPreviewTask, error)
-	ConsumeGitPreview(ctx context.Context, p *types.GitPreview, confirmRemoval bool, validate func(*types.DataSource, []types.GitBinding) error) (*types.GitPreviewTask, error)
+	ConsumeGitPreview(ctx context.Context, p *types.GitPreview, confirmRemoval bool, validate func(*types.DataSource, []types.GitBinding, types.GitDocuments) error, publish ...bool) (*types.GitPreviewTask, error)
 }
 
 // DataSourceRepository defines database access patterns for data sources

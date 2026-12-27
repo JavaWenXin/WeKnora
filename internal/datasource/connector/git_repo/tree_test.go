@@ -42,8 +42,8 @@ func TestManifest(t *testing.T) {
 	require.Equal(t, []string{"missing.md", "Gone/"}, missing.Include)
 	require.Equal(t, []string{"none/"}, missing.Exclude)
 	require.Len(t, got, 10)
-	require.Equal(t, Entry{Path: "a.md", BlobID: text.String(), Size: 6}, got[0])
-	require.Equal(t, Entry{Path: "docs/x.markdown", BlobID: text.String(), Size: 6}, got[3])
+	require.Equal(t, Entry{Path: "a.md", BlobID: text.String(), Size: 6, FileHash: "a7bac2239fcdcb3a067903d8077c4a07"}, got[0])
+	require.Equal(t, Entry{Path: "docs/x.markdown", BlobID: text.String(), Size: 6, FileHash: "a7bac2239fcdcb3a067903d8077c4a07"}, got[3])
 	require.Equal(t, Entry{Path: "link.md", BlobID: link.String(), Size: 13, Reason: "symlink"}, got[6])
 	require.Equal(t, Entry{Path: "module", Reason: "submodule"}, got[7])
 	for i, want := range []string{"a.md:", "bad.md:invalid_utf8", "bin.md:binary", "docs/x.markdown:", "large.md:too_large", "lfs.md:lfs_pointer", "link.md:symlink", "module:submodule", "other.txt:unsupported_extension", "sample.md:"} {
@@ -143,7 +143,7 @@ func TestManifestDrivePrefixes(t *testing.T) {
 			entries, err := m.Manifest(t.Context(), head, rules, 1024)
 			if prefix == "1:" {
 				require.NoError(t, err)
-				require.Equal(t, []Entry{{Path: "1:/a.md", BlobID: blob.String(), Size: 5}}, entries)
+				require.Equal(t, []Entry{{Path: "1:/a.md", BlobID: blob.String(), Size: 5, FileHash: "5d41402abc4b2a76b9719d911017c592"}}, entries)
 				return
 			}
 			require.ErrorIs(t, err, errPack)
@@ -176,7 +176,7 @@ func TestManifestPublishedDirectory(t *testing.T) {
 	rules.PublishedPaths = map[string]bool{"a.md": true, "b.md": true, "excluded.md": true}
 	entries, missing, err := m.ManifestWithUnmatched(t.Context(), head, rules, 1024)
 	require.NoError(t, err)
-	require.Equal(t, []Entry{{Path: "a.md", Reason: "directory"}, {Path: "b.md", Reason: "directory"}, {Path: "b.md/child.md", BlobID: blob.String(), Size: 4}}, entries)
+	require.Equal(t, []Entry{{Path: "a.md", Reason: "directory"}, {Path: "b.md", Reason: "directory"}, {Path: "b.md/child.md", BlobID: blob.String(), Size: 4, FileHash: "1cb251ec0d568de6a929b520c4aed8d1"}}, entries)
 	require.Equal(t, []string{"ordinary.md"}, missing.Include)
 	require.Empty(t, missing.Exclude)
 }
@@ -193,7 +193,7 @@ func TestManifestExcludedDirectory(t *testing.T) {
 		rules.PublishedPaths = map[string]bool{"a.md": published}
 		entries, missing, err := m.ManifestWithUnmatched(t.Context(), head, rules, 1024)
 		require.NoError(t, err)
-		require.Equal(t, []Entry{{Path: "b.md", BlobID: blob.String(), Size: 4}}, entries)
+		require.Equal(t, []Entry{{Path: "b.md", BlobID: blob.String(), Size: 4, FileHash: "1cb251ec0d568de6a929b520c4aed8d1"}}, entries)
 		require.Empty(t, missing.Include)
 		if published {
 			require.Empty(t, missing.Exclude)

@@ -7,27 +7,27 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
-func (s *chunkService) writableChunk(ctx context.Context, id string) (*types.Chunk, error) {
+func (s *chunkService) writableChunk(ctx context.Context, id string) (*types.Chunk, *types.Knowledge, error) {
 	tenant, err := writeExecutionTenant(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	chunk, err := s.chunkRepository.GetChunkByID(ctx, tenant, id)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if chunk == nil || chunk.ID != id || chunk.TenantID != tenant {
-		return nil, apperrors.NewNotFoundError("chunk not found")
+		return nil, nil, apperrors.NewNotFoundError("chunk not found")
 	}
 	knowledge, _, err := loadKnowledgeWrite(ctx, s.knowledgeRepo, s.kbRepository, chunk.KnowledgeID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if chunk.KnowledgeBaseID != knowledge.KnowledgeBaseID {
-		return nil, apperrors.NewForbiddenError("chunk does not belong to its knowledge base")
+		return nil, nil, apperrors.NewForbiddenError("chunk does not belong to its knowledge base")
 	}
 	copyOfChunk := *chunk
-	return &copyOfChunk, nil
+	return &copyOfChunk, knowledge, nil
 }
 
 func sameChunkDocument(a, b *types.Chunk) bool {

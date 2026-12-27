@@ -366,11 +366,12 @@ func (s *chunkService) UpdateChunks(ctx context.Context, chunks []*types.Chunk) 
 // Returns:
 //   - error: Any error encountered during deletion
 func (s *chunkService) DeleteChunk(ctx context.Context, id string) error {
-	if _, err := s.writableChunk(ctx, id); err != nil {
+	_, knowledge, err := s.writableChunk(ctx, id)
+	if err != nil {
 		return err
 	}
 	tenantID := types.MustTenantIDFromContext(ctx)
-	err := s.chunkRepository.DeleteChunk(ctx, tenantID, id)
+	err = s.chunkRepository.DeleteChunk(repository.WithManualChunkEdit(ctx, knowledge), tenantID, id)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{
 			"tenant_id": tenantID,
@@ -426,7 +427,8 @@ func (s *chunkService) DeleteChunks(ctx context.Context, ids []string) error {
 // Returns:
 //   - error: Any error encountered during bulk deletion
 func (s *chunkService) DeleteChunksByKnowledgeID(ctx context.Context, knowledgeID string) error {
-	if _, err := loadKnowledgeWriteBatch(ctx, s.knowledgeRepo, s.kbRepository, []string{knowledgeID}); err != nil {
+	docs, err := loadKnowledgeWriteBatch(ctx, s.knowledgeRepo, s.kbRepository, []string{knowledgeID})
+	if err != nil {
 		return err
 	}
 	logger.Info(ctx, "Start deleting all chunks by knowledge ID")
@@ -435,7 +437,7 @@ func (s *chunkService) DeleteChunksByKnowledgeID(ctx context.Context, knowledgeI
 	tenantID := types.MustTenantIDFromContext(ctx)
 	logger.Infof(ctx, "Tenant ID: %d", tenantID)
 
-	err := s.chunkRepository.DeleteChunksByKnowledgeID(ctx, tenantID, knowledgeID)
+	err = s.chunkRepository.DeleteChunksByKnowledgeID(repository.WithManualChunkEdit(ctx, docs[0]), tenantID, knowledgeID)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{
 			"knowledge_id": knowledgeID,
@@ -500,7 +502,7 @@ func (s *chunkService) ListChunkByParentID(
 func (s *chunkService) UpdateDocumentChunk(
 	ctx context.Context, chunkID string, content *string, isEnabled *bool, expectedRevision *int,
 ) (*types.Chunk, error) {
-	chunk, err := s.writableChunk(ctx, chunkID)
+	chunk, _, err := s.writableChunk(ctx, chunkID)
 	if err != nil {
 		return nil, err
 	}
@@ -886,7 +888,7 @@ func (s *chunkService) UpsertGeneratedQuestion(
 	if question == "" {
 		return nil, fmt.Errorf("question cannot be empty")
 	}
-	chunk, err := s.writableChunk(ctx, chunkID)
+	chunk, knowledge, err := s.writableChunk(ctx, chunkID)
 	if err != nil {
 		return nil, err
 	}
@@ -920,7 +922,7 @@ func (s *chunkService) UpsertGeneratedQuestion(
 	if err := chunk.SetDocumentMetadata(meta); err != nil {
 		return nil, err
 	}
-	if err := s.chunkRepository.UpdateChunk(ctx, chunk); err != nil {
+	if err := s.chunkRepository.UpdateChunk(repository.WithManualChunkEdit(ctx, knowledge), chunk); err != nil {
 		return nil, err
 	}
 	if err := s.syncChunkIndex(ctx, chunk); err != nil {
@@ -942,7 +944,7 @@ func (s *chunkService) DeleteGeneratedQuestion(ctx context.Context, chunkID stri
 	tenantID := types.MustTenantIDFromContext(ctx)
 
 	// 1. Get the chunk
-	chunk, err := s.writableChunk(ctx, chunkID)
+	chunk, knowledge, err := s.writableChunk(ctx, chunkID)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{
 			"chunk_id":  chunkID,
@@ -1029,7 +1031,7 @@ func (s *chunkService) DeleteGeneratedQuestion(ctx context.Context, chunkID stri
 		return fmt.Errorf("failed to set chunk metadata: %w", err)
 	}
 
-	if err := s.chunkRepository.UpdateChunk(ctx, chunk); err != nil {
+	if err := s.chunkRepository.UpdateChunk(repository.WithManualChunkEdit(ctx, knowledge), chunk); err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{
 			"chunk_id": chunkID,
 		})

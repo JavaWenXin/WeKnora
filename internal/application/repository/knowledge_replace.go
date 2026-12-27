@@ -18,6 +18,11 @@ func (r *knowledgeRepository) ReplaceKnowledge(
 		return fmt.Errorf("invalid knowledge replacement")
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if after.Channel == types.ConnectorTypeGitRepo {
+			if err := guardGitWrite(ctx, tx, before, after); err != nil {
+				return err
+			}
+		}
 		// The primary-key lookup locks only the source row. Comparing the snapshot
 		// prevents a second sync from replacing a row another writer has retired
 		// or changed while this sync was preparing its replacement.
@@ -31,7 +36,7 @@ func (r *knowledgeRepository) ReplaceKnowledge(
 			return fmt.Errorf("knowledge changed during replacement: %s", before.ID)
 		}
 		repo := &knowledgeRepository{db: tx}
-		if err := repo.CreateKnowledge(ctx, after); err != nil {
+		if err := repo.insertKnowledge(ctx, after); err != nil {
 			return err
 		}
 		if len(tagIDs) > 0 {

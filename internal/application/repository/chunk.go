@@ -12,6 +12,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrChunkRevisionConflict = errors.New("chunk revision conflict")
@@ -443,10 +444,50 @@ func (r *chunkRepository) ListChunksByParentIDsOnly(
 	return chunks, nil
 }
 
+type manualChunkKey struct{}
+type manualChunkEdit struct{ kb, id string }
+
+func WithManualChunkEdit(ctx context.Context, k *types.Knowledge) context.Context {
+	if k.Channel != types.ConnectorTypeGitRepo {
+		return ctx
+	}
+	return context.WithValue(ctx, manualChunkKey{}, manualChunkEdit{k.KnowledgeBaseID, k.ID})
+}
+
+func (r *chunkRepository) editChunks(ctx context.Context, tenant uint64, onEmpty error, write func(*gorm.DB) *gorm.DB) error {
+	edit, manual := ctx.Value(manualChunkKey{}).(manualChunkEdit)
+	db := r.db.WithContext(ctx)
+	if !manual {
+		return write(db).Error
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		var k types.Knowledge
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,channel").Where("tenant_id=? AND knowledge_base_id=? AND id=?", tenant, edit.kb, edit.id).Take(&k).Error; err != nil {
+			return err
+		}
+		if k.Channel != types.ConnectorTypeGitRepo {
+			return ErrChunkNotFound
+		}
+		result := write(tx.Where("knowledge_base_id=? AND knowledge_id=?", edit.kb, edit.id))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return onEmpty
+		}
+		return gitDocumentResult(tx, k.ID).UpdateColumn("chunks_manually_edited", true).Error
+	})
+}
+
 // UpdateChunk updates a chunk using GORM Save, which updates ALL fields
 // except SeqID (auto-increment, must not be overwritten).
 // Make sure the chunk object is complete (e.g., fetched from DB) before calling this method.
 func (r *chunkRepository) UpdateChunk(ctx context.Context, chunk *types.Chunk) error {
+	if _, ok := ctx.Value(manualChunkKey{}).(manualChunkEdit); ok {
+		return r.editChunks(ctx, chunk.TenantID, ErrChunkNotFound, func(tx *gorm.DB) *gorm.DB {
+			return tx.Model(&types.Chunk{}).Where("tenant_id=? AND id=? AND content_revision=?", chunk.TenantID, chunk.ID, chunk.ContentRevision).Update("metadata", chunk.Metadata)
+		})
+	}
 	return r.db.WithContext(ctx).Omit("SeqID").Save(chunk).Error
 }
 
@@ -670,7 +711,9 @@ func (r *chunkRepository) UpdateChunkFieldsByIDs(
 
 // DeleteChunk deletes a chunk by its ID
 func (r *chunkRepository) DeleteChunk(ctx context.Context, tenantID uint64, id string) error {
-	return r.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", tenantID, id).Delete(&types.Chunk{}).Error
+	return r.editChunks(ctx, tenantID, ErrChunkNotFound, func(tx *gorm.DB) *gorm.DB {
+		return tx.Where("tenant_id = ? AND id = ?", tenantID, id).Delete(&types.Chunk{})
+	})
 }
 
 // DeleteChunks deletes chunks by IDs in batch.
@@ -696,9 +739,9 @@ func (r *chunkRepository) DeleteChunks(ctx context.Context, tenantID uint64, ids
 // The rows remain available for recovery until a later successful replacement
 // proves that a newer chunk with the same document position is now active.
 func (r *chunkRepository) DeleteChunksByKnowledgeID(ctx context.Context, tenantID uint64, knowledgeID string) error {
-	return r.db.WithContext(ctx).Where(
-		"tenant_id = ? AND knowledge_id = ?", tenantID, knowledgeID,
-	).Delete(&types.Chunk{}).Error
+	return r.editChunks(ctx, tenantID, nil, func(tx *gorm.DB) *gorm.DB {
+		return tx.Where("tenant_id = ? AND knowledge_id = ?", tenantID, knowledgeID).Delete(&types.Chunk{})
+	})
 }
 
 // PurgeSupersededChunksByKnowledgeID permanently removes only soft-deleted

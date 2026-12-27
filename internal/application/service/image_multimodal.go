@@ -171,8 +171,8 @@ func (s *ImageMultimodalService) Handle(ctx context.Context, task *asynq.Task) (
 	}
 
 	logger.Infof(ctx,
-		"[ImageMultimodal] Processing image: chunk=%s, url=%s, attrs=%v",
-		payload.ChunkID, payload.ImageURL, payload.ImageAttrsEnabled)
+		"[ImageMultimodal] Processing image: chunk=%s, attrs=%v",
+		payload.ChunkID, payload.ImageAttrsEnabled)
 
 	ctx = context.WithValue(ctx, types.TenantIDContextKey, payload.TenantID)
 	if payload.Language != "" {
@@ -183,8 +183,8 @@ func (s *ImageMultimodalService) Handle(ctx context.Context, task *asynq.Task) (
 	// this stale image would drain a slot of the new run and finalize it
 	// before its images are done.
 	if attemptSuperseded(ctx, s.tracker(), payload.KnowledgeID, payload.Attempt) {
-		logger.Infof(ctx, "[ImageMultimodal] Attempt %d of %s superseded, dropping image %s",
-			payload.Attempt, payload.KnowledgeID, payload.ImageURL)
+		logger.Infof(ctx, "[ImageMultimodal] Attempt %d of %s superseded, dropping image %d",
+			payload.Attempt, payload.KnowledgeID, payload.ImageIndex)
 		return nil
 	}
 
@@ -240,8 +240,8 @@ func (s *ImageMultimodalService) Handle(ctx context.Context, task *asynq.Task) (
 	}
 	if drop {
 		logger.Infof(ctx,
-			"[ImageMultimodal] Dropping task chunk=%s knowledge=%s kb=%s image=%s",
-			payload.ChunkID, payload.KnowledgeID, payload.KnowledgeBaseID, payload.ImageURL)
+			"[ImageMultimodal] Dropping task chunk=%s knowledge=%s kb=%s image=%d",
+			payload.ChunkID, payload.KnowledgeID, payload.KnowledgeBaseID, payload.ImageIndex)
 		// Still count this image toward the parent finalize gate so a task
 		// of dropped orphans cannot strand multimodal:pending forever.
 		return s.checkAndFinalizeAllImages(ctx, payload)
@@ -275,7 +275,7 @@ func (s *ImageMultimodalService) Handle(ctx context.Context, task *asynq.Task) (
 		// stranded in "processing" forever.
 		if handleErr == nil || imageRetriesExhausted(ctx, payload) || errors.Is(handleErr, asynq.SkipRetry) {
 			if handleErr != nil {
-				logger.Warnf(ctx, "[ImageMultimodal] Terminal image failure for %s, image %d: %v",
+				logger.Warnf(ctx, "[ImageMultimodal] Terminal image failure for %s, image %d: %T",
 					payload.KnowledgeID, payload.ImageIndex, handleErr)
 			}
 			if err := s.checkAndFinalizeAllImages(ctx, payload); err != nil {
@@ -286,7 +286,7 @@ func (s *ImageMultimodalService) Handle(ctx context.Context, task *asynq.Task) (
 		} else {
 			logger.Infof(ctx,
 				"[ImageMultimodal] Skip finalize on retryable error for %s (will count on last attempt)",
-				payload.ImageURL)
+				payload.KnowledgeID)
 		}
 	}()
 	vlmModel, vlmCfg, err := s.resolveVLM(ctx, payload.KnowledgeBaseID, payload.KnowledgeID)
@@ -404,7 +404,7 @@ func (s *ImageMultimodalService) processImage(
 	// skipped (the deferred finalize still counts it).
 	imgBytes, readErr := s.readImageBytes(ctx, *payload)
 	if readErr != nil {
-		logger.Errorf(ctx, "[ImageMultimodal] Skip unreadable image %s: %v", payload.ImageURL, readErr)
+		logger.Errorf(ctx, "[ImageMultimodal] Skip unreadable image %s: %T", payload.KnowledgeID, readErr)
 		out[keyOutcome] = outcomeUnreadable
 		out[keyReadError] = readErr.Error()
 		handleErr = fmt.Errorf("read source image: %w", readErr)
@@ -1000,19 +1000,19 @@ func (s *ImageMultimodalService) indexImageVector(
 
 	prepared, err := imageprep.Prepare(img, imageModel.ImageLimits())
 	if err != nil {
-		logger.Warnf(ctx, "[ImageMultimodal] Image %s not embeddable: %v", payload.ImageURL, err)
+		logger.Warnf(ctx, "[ImageMultimodal] Image %s not embeddable: %T", payload.KnowledgeID, err)
 		return "failed: " + err.Error()
 	}
 	vectors, err := imageModel.BatchEmbedImages(ctx, []embedding.Image{prepared})
 	if err != nil {
-		logger.Warnf(ctx, "[ImageMultimodal] Image embedding failed for %s: %v", payload.ImageURL, err)
+		logger.Warnf(ctx, "[ImageMultimodal] Image embedding failed for %s: %T", payload.KnowledgeID, err)
 		return "failed: " + err.Error()
 	}
 	if dims := model.GetDimensions(); dims > 0 && len(vectors[0]) != dims {
 		// The index is laid out for the text vectors' width; a vector of
 		// another would land in a different collection or be refused.
 		logger.Warnf(ctx, "[ImageMultimodal] Image vector for %s has %d dimensions, the index %d",
-			payload.ImageURL, len(vectors[0]), dims)
+			payload.KnowledgeID, len(vectors[0]), dims)
 		return fmt.Sprintf("failed: %d dimensions, index has %d", len(vectors[0]), dims)
 	}
 
@@ -1051,7 +1051,7 @@ func (s *ImageMultimodalService) indexImageVector(
 		}
 		// The chunk stays unindexed: nothing retrieves it, and a re-parse
 		// replaces it with the rest of the knowledge's chunks.
-		logger.Warnf(ctx, "[ImageMultimodal] Failed to index image vector for %s: %v", payload.ImageURL, err)
+		logger.Warnf(ctx, "[ImageMultimodal] Failed to index image vector for %s: %T", payload.KnowledgeID, err)
 		return "failed: " + err.Error()
 	}
 	if len(staged) > 0 {
@@ -1066,7 +1066,7 @@ func (s *ImageMultimodalService) indexImageVector(
 			logger.Warnf(ctx, "[ImageMultimodal] Failed to mark image vector chunk %s indexed: %v", chunk.ID, err)
 		}
 	}
-	logger.Infof(ctx, "[ImageMultimodal] Indexed image vector chunk %s for image %s", chunk.ID, payload.ImageURL)
+	logger.Infof(ctx, "[ImageMultimodal] Indexed image vector chunk %s for knowledge %s", chunk.ID, payload.KnowledgeID)
 	return "indexed"
 }
 
@@ -1190,7 +1190,7 @@ func (s *ImageMultimodalService) readImageBytes(ctx context.Context, payload typ
 		if data, err := os.ReadFile(payload.ImageLocalPath); err == nil {
 			return data, nil
 		} else {
-			logger.Warnf(ctx, "[ImageMultimodal] Local file %s not available (%v), falling back to URL", payload.ImageLocalPath, err)
+			logger.Warnf(ctx, "[ImageMultimodal] Local file not available (%T), falling back to URL", err)
 		}
 	}
 

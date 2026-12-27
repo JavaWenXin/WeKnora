@@ -14,6 +14,7 @@ import (
 	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
+	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -106,8 +107,16 @@ func (c *previewCache) ReadManifest(ctx context.Context, tenant uint64, source s
 	return m, c.err
 }
 
+func installGitPreviewTables(t *testing.T, f *sqliteDataSourceDeleteFixture) {
+	t.Helper()
+	sql, err := gitTestMigrations(t)
+	require.NoError(t, err)
+	require.NoError(t, f.db.Exec(string(sql)).Error)
+}
+
 func TestGitPreviewReadOnly(t *testing.T) {
 	s, f, ctx := memberPreviewFixture(t)
+	installGitPreviewTables(t, f)
 	f.ds.LastSyncCursor = types.JSON(`{"offset":5}`)
 	require.NoError(t, f.dsRepo.Update(ctx, f.ds))
 	r := &previewRepo{DataSourceRepository: f.dsRepo, GitPreviewRepository: f.dsRepo.(interfaces.GitPreviewRepository), source: f.ds, rows: []types.GitBinding{published("b.md"), published("c.md")}}
@@ -170,6 +179,7 @@ func TestGitPreviewRejectsIncomplete(t *testing.T) {
 		require.Nil(t, p)
 	}
 	reject()
+	installGitPreviewTables(t, f)
 	r := &previewRepo{DataSourceRepository: f.dsRepo, GitPreviewRepository: f.dsRepo.(interfaces.GitPreviewRepository), source: f.ds}
 	s.dsRepo = r
 	reject()
@@ -213,6 +223,7 @@ func TestGitPreviewRejectsIncomplete(t *testing.T) {
 func TestGitPreviewReauthorize(t *testing.T) {
 	t.Setenv("SYSTEM_AES_KEY", "01234567890123456789012345678901")
 	s, f, ctx := memberPreviewFixture(t)
+	installGitPreviewTables(t, f)
 	s.dsRepo = &previewRepo{DataSourceRepository: f.dsRepo, GitPreviewRepository: f.dsRepo.(interfaces.GitPreviewRepository), source: f.ds, rows: []types.GitBinding{}}
 	c := &previewCache{wait: func() {
 		_, err := s.UpdateDataSourceCredentials(ctx, f.ds.ID, map[string]any{"access_token": "synthetic-new", "read_only_confirmed": true})
@@ -232,7 +243,7 @@ func TestGitPreviewReauthorize(t *testing.T) {
 
 func TestGitPreviewConfirm(t *testing.T) {
 	s, f, ctx := memberPreviewFixture(t)
-	sql, err := os.ReadFile("../../../migrations/sqlite/000062_git_preview.up.sql")
+	sql, err := gitTestMigrations(t)
 	require.NoError(t, err)
 	require.NoError(t, f.db.Exec(string(sql)).Error)
 	s.gitCache = &previewCache{}
@@ -268,7 +279,7 @@ func TestGitPreviewConfirmChanges(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, ctx := memberPreviewFixture(t)
 			id := f.ds.ID
-			sql, err := os.ReadFile("../../../migrations/sqlite/000062_git_preview.up.sql")
+			sql, err := gitTestMigrations(t)
 			require.NoError(t, err)
 			require.NoError(t, f.db.Exec(string(sql)).Error)
 			c := &previewCache{}
@@ -349,7 +360,7 @@ func TestGitPreviewConfirmChanges(t *testing.T) {
 
 func TestGitPreviewQueuedRetry(t *testing.T) {
 	s, f, ctx := memberPreviewFixture(t)
-	sql, err := os.ReadFile("../../../migrations/sqlite/000062_git_preview.up.sql")
+	sql, err := gitTestMigrations(t)
 	require.NoError(t, err)
 	require.NoError(t, f.db.Exec(string(sql)).Error)
 	cache := &previewCache{}
@@ -371,10 +382,14 @@ func TestGitPreviewQueuedRetry(t *testing.T) {
 func memberPreviewFixture(t *testing.T) (*DataSourceService, *sqliteDataSourceDeleteFixture, context.Context) {
 	t.Helper()
 	s, f, _, ctx := gitFixture(t)
+	require.NoError(t, f.db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP)`).Error)
+	require.NoError(t, f.db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp)`).Error)
 	require.NoError(t, f.db.AutoMigrate(&types.TenantMember{}))
 	require.NoError(t, f.db.Exec(`CREATE TABLE knowledge_bases(id text PRIMARY KEY,tenant_id bigint,deleted_at timestamp)`).Error)
 	require.NoError(t, f.db.Exec(`INSERT INTO knowledge_bases VALUES (?,1,NULL)`, f.ds.KnowledgeBaseID).Error)
 	require.NoError(t, repository.NewTenantMemberRepository(f.db).Create(ctx, &types.TenantMember{TenantID: 1, UserID: "u", Role: types.TenantRoleAdmin}))
+	require.NoError(t, f.db.Exec("CREATE TABLE users(id text PRIMARY KEY,is_active boolean,deleted_at timestamp)").Error)
+	require.NoError(t, f.db.Exec("INSERT INTO users VALUES('u',true,NULL)").Error)
 	return s, f, ctx
 }
 
@@ -383,7 +398,7 @@ func TestGitPreviewMemberRevocation(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, ctx := memberPreviewFixture(t)
 			id := f.ds.ID
-			sql, err := os.ReadFile("../../../migrations/sqlite/000062_git_preview.up.sql")
+			sql, err := gitTestMigrations(t)
 			require.NoError(t, err)
 			require.NoError(t, f.db.Exec(string(sql)).Error)
 			cache := &previewCache{}
@@ -434,6 +449,7 @@ func TestGitPreviewMemberRevocation(t *testing.T) {
 
 func TestGitPreviewPublishedDirectory(t *testing.T) {
 	s, f, ctx := memberPreviewFixture(t)
+	installGitPreviewTables(t, f)
 	other := published("c.md")
 	other.Owned = false
 	s.dsRepo = &previewRepo{DataSourceRepository: f.dsRepo, GitPreviewRepository: f.dsRepo.(interfaces.GitPreviewRepository), source: f.ds, rows: []types.GitBinding{published("a.md"), other}}
@@ -450,7 +466,7 @@ func TestGitPreviewPublishedDirectory(t *testing.T) {
 
 func TestGitPreviewConfirmPublishedDirectory(t *testing.T) {
 	s, f, ctx := memberPreviewFixture(t)
-	sql, err := os.ReadFile("../../../migrations/sqlite/000062_git_preview.up.sql")
+	sql, err := gitTestMigrations(t)
 	require.NoError(t, err)
 	require.NoError(t, f.db.Exec(string(sql)).Error)
 	require.NoError(t, f.db.Exec(`INSERT INTO git_bindings VALUES(1,?,?, 'https://git.example.org/team/demo.git','main','a.md','old',?,'markdown-v1',false,7)`, f.ds.KnowledgeBaseID, f.ds.ID, previewBlob).Error)
@@ -472,7 +488,7 @@ func TestGitPreviewConfirmExcludedDirectory(t *testing.T) {
 	for _, scenario := range []string{"retry", "binding_changed_while_waiting", "binding_changed_during_scan"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, ctx := memberPreviewFixture(t)
-			sql, err := os.ReadFile("../../../migrations/sqlite/000062_git_preview.up.sql")
+			sql, err := gitTestMigrations(t)
 			require.NoError(t, err)
 			require.NoError(t, f.db.Exec(string(sql)).Error)
 			require.NoError(t, f.db.Exec(`INSERT INTO git_bindings VALUES(1,?,?, 'https://git.example.org/team/demo.git','main','a.md','old',?,'markdown-v1',false,7)`, f.ds.KnowledgeBaseID, f.ds.ID, previewBlob).Error)
@@ -523,4 +539,101 @@ func TestGitPreviewConfirmExcludedDirectory(t *testing.T) {
 			require.Equal(t, task.ID, again.ID)
 		})
 	}
+}
+
+func TestGitPreviewManualCopy(t *testing.T) {
+	s, f, ctx := memberPreviewFixture(t)
+	sql, err := gitTestMigrations(t)
+	require.NoError(t, err)
+	require.NoError(t, f.db.Exec(string(sql)).Error)
+
+	require.NoError(t, f.db.Exec(`INSERT INTO knowledges(id,tenant_id,knowledge_base_id,file_name,file_hash,channel,metadata,deleted_at) VALUES('manual',1,?,'a.md','hash','web','{}',NULL)`, f.ds.KnowledgeBaseID).Error)
+	s.gitCache = &previewCache{}
+	p, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "manual_name", p.Changes[0].Reason)
+	p, err = s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil, "a.md")
+	require.NoError(t, err)
+	require.True(t, p.Changes[0].CreateSeparate)
+	require.Equal(t, types.GitAdded, p.Changes[0].Kind)
+	_, err = s.ConfirmGit(ctx, f.ds.ID, p.ID, false)
+	require.NoError(t, err)
+	s.gitCache = &previewCache{entries: []gitrepo.Entry{{Path: "a.md", BlobID: previewBlob, FileHash: "hash"}}}
+	p, err = s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "manual_copy", p.Changes[0].Reason)
+	_, err = s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil, "a.md")
+	require.Error(t, err)
+	require.NoError(t, f.db.Exec(`UPDATE knowledges SET channel='git_repo',metadata='{"datasource_id":"other","external_id":"other-repository"}'`).Error)
+	p, err = s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, types.GitAdded, p.Changes[0].Kind)
+	require.NoError(t, f.db.Exec(`UPDATE knowledges SET channel='web',metadata='{}'`).Error)
+	_, err = s.ConfirmGit(ctx, f.ds.ID, p.ID, false)
+	require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
+}
+
+func gitTestMigrations(t *testing.T) ([]byte, error) {
+	t.Helper()
+	a, e := os.ReadFile("../../../migrations/sqlite/000062_git_preview.up.sql")
+	require.NoError(t, e)
+	b, e := os.ReadFile("../../../migrations/sqlite/000063_git_publications.up.sql")
+	return append(a, b...), e
+}
+
+func TestGitPreviewPublicationIntent(t *testing.T) {
+	s, f, ctx := memberPreviewFixture(t)
+	sql, err := gitTestMigrations(t)
+	require.NoError(t, err)
+	require.NoError(t, f.db.Exec(string(sql)).Error)
+	s.knowledgeService = gitDocuments{}
+	s.gitCache = &previewCache{entries: []gitrepo.Entry{{Path: "a.md", BlobID: previewBlob, FileHash: strings.Repeat("a", 32)}}}
+	p, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	s.taskEnqueuer = syncScheduleRecorder{make(chan *asynq.Task, 1)}
+	task, err := s.PublishGit(ctx, f.ds.ID, p.ID, false)
+	require.NoError(t, err)
+	_, _, err = s.dsRepo.(gitExecutorStore).StartGitTask(ctx, task.ID, "queued", 0)
+	require.NoError(t, err)
+	store := f.dsRepo.(interfaces.GitPublicationRepository)
+	claim, err := store.ClaimGitPath(ctx, p, task.ID, "a.md")
+	require.NoError(t, err)
+	id, err := gitrepo.DocumentIdentity("gitea", "https://git.example.org:443/team/demo", "main", "a.md", p.SHA)
+	require.NoError(t, err)
+	require.Equal(t, id.ExternalID, claim.ExternalID)
+	pending, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "publication_in_progress", pending.Changes[0].Reason)
+	s.gitCache = nil
+	require.ErrorIs(t, s.DeleteDataSource(ctx, f.ds.ID), types.ErrGitSourceOccupied)
+	require.NoError(t, store.AbortGitPath(ctx, *claim))
+	require.NoError(t, s.DeleteDataSource(ctx, f.ds.ID))
+}
+
+func TestGitPreviewEditedChunk(t *testing.T) {
+	s, f, ctx := memberPreviewFixture(t)
+	sql, err := gitTestMigrations(t)
+	require.NoError(t, err)
+	require.NoError(t, f.db.Exec(string(sql)).Error)
+	s.gitCache = &previewCache{entries: []gitrepo.Entry{{Path: "a.md", BlobID: previewBlob, FileHash: strings.Repeat("a", 32)}}}
+	id, err := gitrepo.DocumentIdentity("gitea", "https://git.example.org/team/demo", "main", "a.md", previewBlob)
+	require.NoError(t, err)
+	metadata, err := json.Marshal(map[string]string{"datasource_id": f.ds.ID, "external_id": id.ExternalID})
+	require.NoError(t, err)
+	require.NoError(t, f.db.Exec(`INSERT INTO git_bindings VALUES(1,?,?, 'https://git.example.org/team/demo.git','main','a.md','doc',?,'markdown-v1',false,1)`, f.ds.KnowledgeBaseID, f.ds.ID, strings.Repeat("b", 40)).Error)
+	require.NoError(t, f.db.Exec(`INSERT INTO knowledges(id,tenant_id,knowledge_base_id,file_name,file_hash,channel,metadata) VALUES('doc',1,?,'a.md','hash','git_repo',?)`, f.ds.KnowledgeBaseID, string(metadata)).Error)
+	p, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, types.GitUpdated, p.Changes[0].Kind)
+	require.NoError(t, f.db.Exec(`INSERT INTO chunks VALUES('c',1,?,'doc',1,NULL)`, f.ds.KnowledgeBaseID).Error)
+	_, err = s.ConfirmGit(ctx, f.ds.ID, p.ID, false)
+	require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
+	p, err = s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, types.GitConflict, p.Changes[0].Kind)
+	require.Equal(t, "manually_modified", p.Changes[0].Reason)
+}
+
+func TestGitNativeIdentity(t *testing.T) {
+	require.True(t, usesSourceIdentityDuplicateCheck(types.ConnectorTypeGitRepo))
 }

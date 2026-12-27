@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/datasource"
+	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -133,38 +136,111 @@ func (r *DataSourceRepository) ReadGitBindings(ctx context.Context, tenant uint6
 }
 
 func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) {
-	var cfg types.DataSourceConfig
-	if json.Unmarshal(ds.Config, &cfg) != nil {
-		return nil, datasource.ErrInvalidConfig
+	repo, branch, err := gitrepo.BindingScope(ds)
+	if err != nil {
+		return nil, err
 	}
-	url, _ := cfg.Settings["repo_url"].(string)
-	branch, _ := cfg.Settings["branch"].(string)
-	if url == "" || branch == "" {
-		return nil, datasource.ErrInvalidConfig
-	}
-	var rows []struct {
+	type bindingRow struct {
 		types.GitBinding `gorm:"embedded"`
 		RepoURL, Branch  string
 	}
-	err := db.Table("git_bindings").Where("tenant_id=? AND knowledge_base_id=? AND (data_source_id=? OR (repo_url=? AND branch=?))", ds.TenantID, ds.KnowledgeBaseID, ds.ID, url, branch).Order("path").Limit(types.GitPreviewEntryLimit + 1).Find(&rows).Error
-	if err != nil {
+	scope := func(table string) *gorm.DB {
+		return db.Session(&gorm.Session{}).Table(table).Where("tenant_id=? AND knowledge_base_id=?", ds.TenantID, ds.KnowledgeBaseID)
+	}
+	var rows []bindingRow
+	if err := scope("git_bindings").Where("data_source_id=?", ds.ID).Limit(types.GitPreviewEntryLimit + 1).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	if len(rows) > types.GitPreviewEntryLimit {
 		return nil, types.ErrGitPreviewInvalid
 	}
+	// 旧地址可能带转义、非标准端口或 .git，先分批规范化地址，再按剩余配额读取映射。
+	const batchSize = 256
+	after := ""
+	for {
+		other := func() *gorm.DB { return scope("git_bindings").Where("data_source_id<>? AND branch=?", ds.ID, branch) }
+		var urls []string
+		if err := other().Distinct("repo_url").Where("repo_url>?", after).Order("repo_url").Limit(batchSize).Pluck("repo_url", &urls).Error; err != nil {
+			return nil, err
+		}
+		var aliases []string
+		for _, raw := range urls {
+			if canonical, err := gitrepo.CanonicalRepoURL(raw); err == nil && canonical == repo {
+				aliases = append(aliases, raw)
+			}
+		}
+		if len(aliases) > 0 {
+			var batch []bindingRow
+			if err := other().Where("repo_url IN ?", aliases).Limit(types.GitPreviewEntryLimit + 1 - len(rows)).Find(&batch).Error; err != nil {
+				return nil, err
+			}
+			rows = append(rows, batch...)
+			if len(rows) > types.GitPreviewEntryLimit {
+				return nil, types.ErrGitPreviewInvalid
+			}
+		}
+		if len(urls) < batchSize {
+			break
+		}
+		after = urls[len(urls)-1]
+	}
+	// G03 存量地址保留原值，按同一身份规则投影后检查重复。
 	bindings := make([]types.GitBinding, 0, len(rows))
-	for i, row := range rows {
-		if row.RepoURL != url || row.Branch != branch || row.DataSourceID == "" || row.KnowledgeID == "" || row.Path == "" || i > 0 && rows[i-1].Path == row.Path {
+	byID := map[string]int{}
+	for _, row := range rows {
+		canonical, err := gitrepo.CanonicalRepoURL(row.RepoURL)
+		if err != nil {
+			return nil, types.ErrGitPreviewInvalid
+		}
+		if canonical != repo || row.Branch != branch {
+			if row.DataSourceID == ds.ID {
+				return nil, types.ErrGitPreviewInvalid
+			}
+			continue
+		}
+		row.ExternalID = gitrepo.ExternalID(repo, branch, row.Path)
+		if _, ok := byID[row.ExternalID]; ok || row.DataSourceID == "" || row.KnowledgeID == "" || !gitrepo.ValidPreviewPath(row.Path) {
 			return nil, types.ErrGitPreviewInvalid
 		}
 		row.Owned = row.DataSourceID == ds.ID
+		byID[row.ExternalID] = len(bindings)
 		bindings = append(bindings, row.GitBinding)
 	}
+	var pubs []gitPublication
+	if err := scope("git_publications").Where("(repo_url=? AND branch=?) OR data_source_id=?", repo, branch, ds.ID).Limit(types.GitPreviewEntryLimit + 1).Find(&pubs).Error; err != nil {
+		return nil, err
+	}
+	if len(pubs) > types.GitPreviewEntryLimit {
+		return nil, types.ErrGitPreviewInvalid
+	}
+	for _, pub := range pubs {
+		if pub.RepoURL != repo || pub.Branch != branch || pub.ExternalID != gitrepo.ExternalID(repo, branch, pub.Path) {
+			return nil, types.ErrGitPreviewInvalid
+		}
+		i, ok := byID[pub.ExternalID]
+		if !ok {
+			if pub.KnowledgeID != "" || pub.IntentID == "" || len(bindings) >= types.GitPreviewEntryLimit {
+				return nil, types.ErrGitPreviewInvalid
+			}
+			i = len(bindings)
+			bindings = append(bindings, types.GitBinding{Path: pub.Path, ExternalID: pub.ExternalID, DataSourceID: pub.DataSourceID, Owned: pub.DataSourceID == ds.ID})
+		}
+		b := &bindings[i]
+		if b.DataSourceID != pub.DataSourceID || b.KnowledgeID != pub.KnowledgeID || b.Path != pub.Path {
+			return nil, types.ErrGitPreviewInvalid
+		}
+		b.SourceURL = pub.SourceURL
+		b.TargetVersion = pub.TargetVersion
+		b.IntentID, b.FileHash, b.PublishedSHA = pub.IntentID, pub.FileHash, pub.PublishedSHA
+	}
+	if len(bindings) > types.GitPreviewEntryLimit {
+		return nil, types.ErrGitPreviewInvalid
+	}
+	slices.SortFunc(bindings, func(a, b types.GitBinding) int { return strings.Compare(a.Path, b.Path) })
 	return bindings, nil
 }
 
-func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.GitPreview, confirmRemoval bool, validate func(*types.DataSource, []types.GitBinding) error) (*types.GitPreviewTask, error) {
+func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.GitPreview, confirmRemoval bool, validate func(*types.DataSource, []types.GitBinding, types.GitDocuments) error, publish ...bool) (*types.GitPreviewTask, error) {
 	var task *types.GitPreviewTask
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// SQLite 在第一次读取前取得写锁，避免两个读事务同时升级。
@@ -204,17 +280,15 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 		if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval {
 			return types.ErrGitRemovalRequired
 		}
-		// SHARE 同时保护尚无映射的路径。并发写入时立即失败，避免与映射写事务互等。
-		if tx.Dialector.Name() == "postgres" {
-			if err := tx.Exec("LOCK TABLE git_bindings IN SHARE MODE NOWAIT").Error; err != nil {
-				return err
-			}
-		}
 		rows, err := gitBindings(tx, &ds)
 		if err != nil {
 			return err
 		}
-		if err := validate(&ds, rows); err != nil {
+		docs, err := gitDocuments(tx, p.TenantID, p.KnowledgeBaseID)
+		if err != nil {
+			return err
+		}
+		if err := validate(&ds, rows, docs); err != nil {
 			return err
 		}
 		now := time.Now().UTC().Truncate(time.Microsecond)
@@ -226,10 +300,126 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			return types.ErrGitPreviewInvalid
 		}
 		task = &types.GitPreviewTask{ID: uuid.NewString(), PreviewID: p.ID, Status: "pending", ConfirmRemoval: confirmRemoval, CreatedAt: now}
-		return tx.Create(task).Error
+		if len(publish) == 1 && publish[0] {
+			if p.PublicationVersion != 1 {
+				return types.ErrGitPreviewInvalid
+			}
+			task.Status = "queued"
+			if key, ok := types.TenantAPIKeyScopeFromContext(ctx); ok {
+				if key.KeyID == 0 {
+					return types.ErrGitPreviewInvalid
+				}
+				task.APIKeyID = key.KeyID
+			}
+		}
+		task.CommitSHA, task.ChangeCount = p.SHA, len(p.Changes)
+		if task.Status == "queued" {
+			task.PublicationVersion = p.PublicationVersion
+			task.ScopeDigest = gitScopeDigest(p, task)
+		}
+		if err := tx.Create(task).Error; err != nil {
+			return err
+		}
+		if task.Status != "queued" {
+			return nil
+		}
+		previous := make(map[string]types.GitBinding, len(rows))
+		for _, b := range rows {
+			if b.Owned {
+				previous[b.Path] = b
+			}
+		}
+		results := make([]gitResultRow, len(p.Changes))
+		for i, c := range p.Changes {
+			status := "skipped"
+			if c.Kind == types.GitAdded || c.Kind == types.GitUpdated {
+				status = "queued"
+			}
+			data, err := json.Marshal(c)
+			if err != nil {
+				return err
+			}
+			results[i].ChangeData = string(data)
+			results[i].ChangeDigest = gitChangeDigest(task.ScopeDigest, i, string(data))
+			if status == "queued" {
+				results[i].PathDigest = gitPathDigest(c.Path)
+			}
+			results[i].GitPublishResult = types.GitPublishResult{TaskID: task.ID, Ordinal: i, Status: status, Reason: c.Reason}
+			if c.Kind == types.GitUnchanged {
+				b := previous[c.Path]
+				results[i].KnowledgeID = b.KnowledgeID
+				results[i].PublishedSHA = b.PublishedSHA
+				results[i].SourceURL = b.SourceURL
+			}
+		}
+		return tx.Table("git_publish_results").CreateInBatches(results, 50).Error
 	})
 	if err != nil {
 		return nil, err
+	}
+	return task, nil
+}
+
+type gitResultRow struct {
+	types.GitPublishResult
+	PathDigest, ChangeData, ChangeDigest string
+}
+
+func gitPathDigest(name string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(name))) }
+
+func gitScopeDigest(p *types.GitPreview, t *types.GitPreviewTask) string {
+	data, _ := json.Marshal([]any{p.ID, p.TenantID, p.KnowledgeBaseID, p.DataSourceID, p.UserID, p.ConfigVersion, p.BindingVersion, t.ID, t.CommitSHA, t.ChangeCount, t.PublicationVersion, t.APIKeyID, t.ConfirmRemoval})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func gitChangeDigest(scope string, ordinal int, data string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%s", scope, ordinal, data))))
+}
+
+func (row *gitResultRow) decode(scope string) error {
+	if row.ChangeDigest != gitChangeDigest(scope, row.Ordinal, row.ChangeData) || json.Unmarshal([]byte(row.ChangeData), &row.GitChange) != nil {
+		return types.ErrGitPreviewInvalid
+	}
+	return nil
+}
+
+func gitTaskHeader(q *gorm.DB) (*types.GitPreview, *types.GitPreviewTask, error) {
+	var h struct {
+		types.GitPreviewTask
+		TenantID                                                             uint64
+		KnowledgeBaseID, DataSourceID, UserID, ConfigVersion, BindingVersion string
+	}
+	err := q.Table("git_previews AS p").Select("t.*,p.tenant_id,p.knowledge_base_id,p.data_source_id,p.user_id,p.config_version,p.binding_version").Joins("JOIN git_preview_tasks AS t ON t.preview_id=p.id").Where("p.consumed_at IS NOT NULL").Take(&h).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil, datasource.ErrDataSourceNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	p := &types.GitPreview{ID: h.PreviewID, TenantID: h.TenantID, KnowledgeBaseID: h.KnowledgeBaseID, DataSourceID: h.DataSourceID, UserID: h.UserID, ConfigVersion: h.ConfigVersion, BindingVersion: h.BindingVersion, SHA: h.CommitSHA, PublicationVersion: h.PublicationVersion}
+	h.CreatedAt = h.CreatedAt.UTC()
+	if h.Status != "pending" && (h.PublicationVersion != 1 || h.ChangeCount < 1 || h.ChangeCount > 2*types.GitPreviewEntryLimit || h.ScopeDigest != gitScopeDigest(p, &h.GitPreviewTask)) {
+		return nil, nil, types.ErrGitPreviewInvalid
+	}
+	return p, &h.GitPreviewTask, nil
+}
+
+func (r *DataSourceRepository) LoadGitTask(ctx context.Context, scope *types.GitPreview) (*types.GitPreviewTask, error) {
+	if err := r.CheckGitPreviewMember(ctx, scope.TenantID, scope.UserID); err != nil {
+		return nil, err
+	}
+	db := r.db.WithContext(ctx)
+	_, task, err := gitTaskHeader(db.Where("p.id=? AND p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND p.user_id=?", scope.ID, scope.TenantID, scope.KnowledgeBaseID, scope.DataSourceID, scope.UserID))
+	if err != nil {
+		return nil, err
+	}
+	if task.Status == "pending" && task.CommitSHA == "" {
+		// G03 存量任务只展示原预览概要，不进入发布流程。
+		p, _, err := loadGitPreview(db, scope)
+		if err != nil {
+			return nil, err
+		}
+		task.CommitSHA, task.ChangeCount = p.SHA, len(p.Changes)
 	}
 	return task, nil
 }

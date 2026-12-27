@@ -68,13 +68,14 @@ func (h *DataSourceHandler) PreviewGit(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Include []string `json:"include"`
-		Exclude []string `json:"exclude"`
+		Include        []string `json:"include"`
+		CreateSeparate []string `json:"create_separate"`
+		Exclude        []string `json:"exclude"`
 	}
 	if !gitBody(c, &req) {
 		return
 	}
-	p, err := h.service.PreviewGit(c.Request.Context(), c.Param("id"), req.Include, req.Exclude)
+	p, err := h.service.PreviewGit(c.Request.Context(), c.Param("id"), req.Include, req.Exclude, req.CreateSeparate...)
 	writeGitPreview(c, p, err, page, size)
 }
 
@@ -87,8 +88,21 @@ func (h *DataSourceHandler) GetGitPreview(c *gin.Context) {
 	writeGitPreview(c, p, err, page, size)
 }
 
+func (h *DataSourceHandler) GetGitTask(c *gin.Context) {
+	page, size, ok := gitPage(c)
+	if !ok {
+		return
+	}
+	v, err := h.service.GetGitTask(c.Request.Context(), c.Param("id"), c.Param("previewID"), page, size)
+	if err != nil {
+		gitPreviewError(c, err)
+		return
+	}
+	c.JSON(200, v)
+}
 func (h *DataSourceHandler) ConfirmGit(c *gin.Context) {
 	var req *struct {
+		ConfirmPublish bool `json:"confirm_publish"`
 		ConfirmRemoval bool `json:"confirm_removal"`
 	}
 	if !gitBody(c, &req) {
@@ -98,7 +112,11 @@ func (h *DataSourceHandler) ConfirmGit(c *gin.Context) {
 		gitPreviewError(c, datasource.ErrInvalidConfig)
 		return
 	}
-	task, err := h.service.ConfirmGit(c.Request.Context(), c.Param("id"), c.Param("previewID"), req.ConfirmRemoval)
+	confirm := h.service.ConfirmGit
+	if req.ConfirmPublish {
+		confirm = h.service.PublishGit
+	}
+	task, err := confirm(c.Request.Context(), c.Param("id"), c.Param("previewID"), req.ConfirmRemoval)
 	if err != nil {
 		gitPreviewError(c, err)
 		return

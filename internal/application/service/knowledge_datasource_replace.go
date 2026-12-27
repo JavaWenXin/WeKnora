@@ -73,35 +73,38 @@ func (s *knowledgeService) persistKnowledgeForCreation(ctx context.Context, know
 func (s *knowledgeService) ReplaceKnowledgeFromDataSource(ctx context.Context, knowledgeID string,
 	item *types.FetchedItem, metadata map[string]string, tagIDs []string, channel string,
 ) (*types.Knowledge, error) {
+	if channel == types.ConnectorTypeGitRepo && (item == nil || len(item.Content) == 0) {
+		return nil, types.ErrGitClaimInvalid
+	}
 	if item == nil || (len(item.Content) == 0 && item.URL == "") {
 		return nil, fmt.Errorf("item has neither content nor URL")
 	}
 	plan, err := s.planKnowledgeDelete(ctx, []string{knowledgeID})
 	if err != nil {
-		return nil, err
+		return nil, fileCreationRejection(channel, err)
 	}
 	previous := plan.knowledge[0]
 	stored := previous.GetMetadata()
 	if metadata["datasource_id"] == "" || metadata["external_id"] == "" ||
 		stored["datasource_id"] != metadata["datasource_id"] || stored["external_id"] != metadata["external_id"] {
-		return nil, fmt.Errorf("datasource knowledge identity changed")
+		return nil, fileCreationRejection(channel, fmt.Errorf("datasource knowledge identity changed"))
 	}
 	if err := s.validateKnowledgeTagIDs(plan.ctx, previous.TenantID, previous.KnowledgeBaseID, tagIDs); err != nil {
-		return nil, err
+		return nil, fileCreationRejection(channel, err)
 	}
 	replacement := &knowledgeReplacement{previous: previous, metadata: metadata, tagIDs: tagIDs}
 	var created *types.Knowledge
 	if len(item.Content) > 0 {
 		file, buildErr := bytesToFileHeader(item.Content, item.FileName)
 		if buildErr != nil {
-			return nil, fmt.Errorf("build file header: %w", buildErr)
+			return nil, fileCreationRejection(channel, fmt.Errorf("build file header: %w", buildErr))
 		}
 		if err := ValidateJSONUploadContent(item.FileName, file); err != nil {
 			var appErr *werrors.AppError
 			if errors.As(err, &appErr) {
-				return nil, fmt.Errorf("%w: %w", errInvalidJSONContent, appErr)
+				return nil, fileCreationRejection(channel, fmt.Errorf("%w: %w", errInvalidJSONContent, appErr))
 			}
-			return nil, err
+			return nil, fileCreationRejection(channel, err)
 		}
 		created, err = s.createKnowledgeFromFile(plan.ctx, previous.KnowledgeBaseID, file, metadata,
 			nil, item.FileName, tagIDs, channel, nil, replacement)

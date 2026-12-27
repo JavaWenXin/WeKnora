@@ -50,7 +50,7 @@ func (r knowledgeImageReader) fileService(
 	// stored on a different backend (multi-backend / post-migration).
 	if _, isResourceRef := types.ParseResourcePath(imageURL); isResourceRef && r.resourceCatalog != nil {
 		if resource, resErr := r.resourceCatalog.Resolve(ctx, imageURL); resErr != nil {
-			logger.Warnf(ctx, "[ImageReader] resolve resource reference failed: url=%s err=%v", imageURL, resErr)
+			logger.Warnf(ctx, "[ImageReader] resolve resource reference failed: %T", resErr)
 		} else if resource != nil {
 			backendID = resource.StorageBackendID
 			provider = strings.ToLower(strings.TrimSpace(resource.Provider))
