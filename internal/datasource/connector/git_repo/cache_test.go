@@ -610,3 +610,30 @@ func TestCacheCleanupAfterQuotaReduction(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheManifest(t *testing.T) {
+	c, cfg, r := fixture(t)
+	rules, err := CompileRules([]string{"**", "absent.md"}, []string{"missing/"})
+	require.NoError(t, err)
+	read := func() (ManifestResult, error) {
+		return c.ReadManifest(t.Context(), 1, "ds", fixedConfig(cfg), rules, 3)
+	}
+	r.head, r.pack = samplePack("120000", "link.md", "target")
+	m, err := read()
+	require.NoError(t, err)
+	require.Equal(t, r.head, m.SHA)
+	require.Equal(t, "symlink", m.Entries[0].Reason)
+	require.Equal(t, []string{"absent.md"}, m.Unmatched.Include)
+	require.Equal(t, []string{"missing/"}, m.Unmatched.Exclude)
+	_, err = read()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, r.posts.Load())
+	r.head, r.pack = samplePack("100644", "a.md", "hello")
+	m, err = read()
+	require.NoError(t, err)
+	require.Equal(t, "too_large", m.Entries[0].Reason)
+	r.head, r.pack = samplePack("100644", "bad\xff.md", "x")
+	m, err = read()
+	require.Error(t, err)
+	require.Empty(t, m)
+}

@@ -13,6 +13,7 @@ import {
 } from '@/api/datasource'
 import { humanizeCron, relativeTime } from '@/utils/cronHumanize'
 import DataSourceEditorDialog from './DataSourceEditorDialog.vue'
+import DataSourceGitPreview from './DataSourceGitPreview.vue'
 import DataSourceSyncLogs from './DataSourceSyncLogs.vue'
 import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -32,6 +33,13 @@ const dataSources = ref<DataSource[]>([])
 const loading = ref(false)
 const editorVisible = ref(false)
 const editingDs = ref<DataSource | null>(null)
+const previewId = ref('')
+const previewSource = computed(() => dataSources.value.find(ds =>
+  ds.id === previewId.value && ds.type === 'git_repo' && ds.knowledge_base_id === props.kbId && canManageDataSource.value,
+))
+watch(previewSource, source => {
+  if (!source) previewId.value = ''
+})
 const logsVisible = ref(false)
 const logsDsId = ref('')
 const logsDsName = ref('')
@@ -51,10 +59,13 @@ function schedulePolling() {
   }, 3000)
 }
 
+let listVersion = 0
 async function loadList(silent = false) {
+  const version = ++listVersion
   if (!silent) loading.value = true
   try {
     const res = await listDataSources(props.kbId)
+    if (version !== listVersion) return
     dataSources.value = res?.data || res || []
     if (editingDs.value) {
       const updated = dataSources.value.find(d => d.id === editingDs.value?.id)
@@ -71,7 +82,7 @@ async function loadList(silent = false) {
   } catch (e: any) {
     console.error(e)
   } finally {
-    if (!silent) loading.value = false
+    if (version === listVersion) loading.value = false
   }
 }
 
@@ -102,10 +113,7 @@ async function removeDataSource(ds: DataSource) {
 }
 
 async function handleSync(ds: DataSource) {
-  if (ds.type === 'git_repo') {
-    MessagePlugin.info(t('datasource.gitRepo.preview'))
-    return
-  }
+  if (ds.type === 'git_repo') return
   try {
     await triggerSync(ds.id)
     MessagePlugin.success(t('datasource.syncTriggered'))
@@ -193,11 +201,20 @@ function onEditorSaved() {
 }
 
 onMounted(loadList)
+watch(() => props.kbId, () => {
+  previewId.value = ''
+  dataSources.value = []
+  stopPolling()
+  void loadList()
+})
 watch(logsVisible, (open, wasOpen) => {
   if (!open && wasOpen) void loadList(true)
 })
 useAssistantDataChange(() => { void loadList(true) }, { areas: ['data_source'] })
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  listVersion++
+  stopPolling()
+})
 </script>
 
 <template>
@@ -247,13 +264,18 @@ onBeforeUnmount(stopPolling)
                         <t-icon name="edit" /> {{ t('datasource.edit') }}
                       </t-dropdown-item>
                       <t-dropdown-item
-                        v-if="canManageDataSource"
-                        :disabled="ds.type === 'git_repo' || isSyncRunning(ds)"
+                        v-if="canManageDataSource && ds.type === 'git_repo'"
+                        @click="previewId = ds.id"
+                      >
+                        <t-icon name="browse" /> {{ t('datasource.gitRepo.openPreview') }}
+                      </t-dropdown-item>
+                      <t-dropdown-item
+                        v-else-if="canManageDataSource"
+                        :disabled="isSyncRunning(ds)"
                         @click="handleSync(ds)"
                       >
                         <t-icon name="refresh" :class="{ 'ds-icon-spin': isSyncRunning(ds) }" />
-                        <template v-if="ds.type === 'git_repo'">{{ t('datasource.gitRepo.requiresPreview') }}</template>
-                        <template v-else>{{ isSyncRunning(ds) ? t('datasource.logStatus.running') : t('datasource.syncNow') }}</template>
+                        {{ isSyncRunning(ds) ? t('datasource.logStatus.running') : t('datasource.syncNow') }}
                       </t-dropdown-item>
                       <t-dropdown-item @click="openLogs(ds)">
                         <t-icon name="root-list" /> {{ t('datasource.logs') }}
@@ -354,6 +376,21 @@ onBeforeUnmount(stopPolling)
       @refresh="loadList(true)"
       @saved="onEditorSaved"
     />
+
+    <t-drawer
+      :visible="!!previewSource"
+      size="min(680px, 100vw)"
+      :header="`${t('datasource.gitRepo.openPreview')} · ${previewSource?.name || ''}`"
+      :footer="false"
+      destroy-on-close
+      @close="previewId = ''"
+    >
+      <DataSourceGitPreview
+        v-if="previewSource"
+        :key="`${previewSource.id}:${previewSource.updated_at}`"
+        :source-id="previewSource.id"
+      />
+    </t-drawer>
 
     <DataSourceSyncLogs
       v-model:visible="logsVisible"
