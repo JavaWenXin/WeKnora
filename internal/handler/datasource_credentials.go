@@ -45,7 +45,7 @@ func (h *DataSourceCredentialsHandler) ownDataSource(c *gin.Context) (*types.Dat
 	}
 	id := c.Param("id")
 	ds, err := h.service.GetDataSource(ctx, id)
-	if err != nil || ds == nil {
+	if err != nil || ds == nil || ds.Type == types.ConnectorTypeGitRepo && (ds.TenantID != tenantID || ds.ID != id) {
 		c.Error(errors.NewNotFoundError("data source not found"))
 		return nil, false
 	}
@@ -96,6 +96,10 @@ func (h *DataSourceCredentialsHandler) Put(c *gin.Context) {
 		_ = c.Error(errors.NewTooManyRequestsError(dataSourceRateLimitMessage))
 		return
 	}
+	if err != nil && ds.Type == types.ConnectorTypeGitRepo {
+		c.Error(errors.NewBadRequestError("failed to update git credentials"))
+		return
+	}
 	if err != nil {
 		logger.ErrorWithFields(c.Request.Context(), err, map[string]interface{}{
 			"data_source_id": secutils.SanitizeForLog(ds.ID),
@@ -139,6 +143,10 @@ func (h *DataSourceCredentialsHandler) DeleteField(c *gin.Context) {
 		return
 	}
 	if err := h.service.ClearDataSourceCredentials(c.Request.Context(), ds.ID); err != nil {
+		if ds.Type == types.ConnectorTypeGitRepo {
+			c.Error(errors.NewInternalServerError("failed to clear git credentials"))
+			return
+		}
 		logger.ErrorWithFields(c.Request.Context(), err, map[string]interface{}{
 			"data_source_id": secutils.SanitizeForLog(ds.ID),
 		})

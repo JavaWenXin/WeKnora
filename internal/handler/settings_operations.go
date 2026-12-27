@@ -116,7 +116,7 @@ func (p PatchDataSourceSyncRequest) apply(existing *types.DataSource) (*types.Da
 	if p.SyncSchedule != nil {
 		updated.SyncSchedule = strings.TrimSpace(*p.SyncSchedule)
 		if err := datasource.ValidateSyncSchedule(updated.SyncSchedule); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid cron expression")
 		}
 	}
 	if p.SyncMode != nil {

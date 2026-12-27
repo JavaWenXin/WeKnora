@@ -121,6 +121,10 @@ func (h *DataSourceHandler) CreateDataSource(c *gin.Context) {
 		return
 	}
 
+	if req.Type == types.ConnectorTypeGitRepo && req.TenantID != 0 && req.TenantID != tenantID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tenant"})
+		return
+	}
 	// Enforce tenant isolation
 	req.TenantID = tenantID
 
@@ -235,6 +239,10 @@ func (h *DataSourceHandler) UpdateDataSource(c *gin.Context) {
 		return
 	}
 
+	if existing.Type == types.ConnectorTypeGitRepo && (req.ID != "" && req.ID != id || req.TenantID != 0 && req.TenantID != existing.TenantID || req.KnowledgeBaseID != "" && req.KnowledgeBaseID != existing.KnowledgeBaseID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid git source identity"})
+		return
+	}
 	req.ID = id
 	req.TenantID = existing.TenantID
 	req.KnowledgeBaseID = existing.KnowledgeBaseID
@@ -341,15 +349,34 @@ func (h *DataSourceHandler) ValidateCredentials(c *gin.Context) {
 	}
 
 	var req struct {
-		Type        string                 `json:"type" binding:"required"`
-		Credentials map[string]interface{} `json:"credentials" binding:"required"`
+		Type            string         `json:"type" binding:"required"`
+		Credentials     map[string]any `json:"credentials"`
+		Settings        map[string]any `json:"settings"`
+		KnowledgeBaseID string         `json:"knowledge_base_id"`
+		TenantID        uint64         `json:"tenant_id"`
+		ID              string         `json:"id"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindJSON(&req); err != nil || req.Type != types.ConnectorTypeGitRepo && req.Credentials == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request: type and credentials are required"})
 		return
 	}
 
-	if err := h.service.ValidateCredentials(ctx, req.Type, req.Credentials); err != nil {
+	var err error
+	if req.Type == types.ConnectorTypeGitRepo {
+		if req.ID != "" || req.TenantID != 0 && req.TenantID != tenantID || req.KnowledgeBaseID == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid git source identity"})
+			return
+		}
+		caller := types.CallerFromContext(ctx)
+		if caller.TenantID != tenantID || !caller.Role.HasPermission(types.TenantRoleAdmin) || caller.UserID == "" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "access denied"})
+			return
+		}
+		err = h.service.ValidateGitCredentials(ctx, req.KnowledgeBaseID, req.Settings, req.Credentials)
+	} else {
+		err = h.service.ValidateCredentials(ctx, req.Type, req.Credentials)
+	}
+	if err != nil {
 		dataSourceRequestError(c, err, err.Error())
 		return
 	}

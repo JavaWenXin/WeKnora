@@ -2,9 +2,12 @@ package datasource
 
 import (
 	"context"
+	"errors"
 
 	"github.com/Tencent/WeKnora/internal/types"
 )
+
+var ErrGitPreviewRequired = errors.New("git sync requires a confirmed preview")
 
 // Connector is the interface that all external data source connectors must implement.
 // Each connector (Feishu, Notion, Confluence, etc.) provides an implementation of this interface.
@@ -355,6 +358,14 @@ var ConnectorMetadataRegistry = map[string]ConnectorMetadata{
 		Priority:     12,
 		AuthType:     "custom",
 		Capabilities: []string{"incremental"},
+	},
+	types.ConnectorTypeGitRepo: {
+		Type:         types.ConnectorTypeGitRepo,
+		Name:         "Git Repository",
+		Description:  "Validate an HTTPS repository and branch",
+		Priority:     14,
+		AuthType:     "token",
+		Capabilities: []string{},
 	},
 	types.ConnectorTypeGitLab: {
 		Type:         types.ConnectorTypeGitLab,

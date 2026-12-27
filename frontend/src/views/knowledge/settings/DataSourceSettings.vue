@@ -102,6 +102,10 @@ async function removeDataSource(ds: DataSource) {
 }
 
 async function handleSync(ds: DataSource) {
+  if (ds.type === 'git_repo') {
+    MessagePlugin.info(t('datasource.gitRepo.preview'))
+    return
+  }
   try {
     await triggerSync(ds.id)
     MessagePlugin.success(t('datasource.syncTriggered'))
@@ -244,11 +248,12 @@ onBeforeUnmount(stopPolling)
                       </t-dropdown-item>
                       <t-dropdown-item
                         v-if="canManageDataSource"
-                        :disabled="isSyncRunning(ds)"
+                        :disabled="ds.type === 'git_repo' || isSyncRunning(ds)"
                         @click="handleSync(ds)"
                       >
                         <t-icon name="refresh" :class="{ 'ds-icon-spin': isSyncRunning(ds) }" />
-                        {{ isSyncRunning(ds) ? t('datasource.logStatus.running') : t('datasource.syncNow') }}
+                        <template v-if="ds.type === 'git_repo'">{{ t('datasource.gitRepo.requiresPreview') }}</template>
+                        <template v-else>{{ isSyncRunning(ds) ? t('datasource.logStatus.running') : t('datasource.syncNow') }}</template>
                       </t-dropdown-item>
                       <t-dropdown-item @click="openLogs(ds)">
                         <t-icon name="root-list" /> {{ t('datasource.logs') }}
@@ -290,14 +295,17 @@ onBeforeUnmount(stopPolling)
               </div>
             </div>
             <p class="ds-card__subtitle">
-              {{ connectorLabel(ds.type) }} · {{ syncModeLabel(ds.sync_mode) }}
+              {{ connectorLabel(ds.type) }} · {{ ds.type === 'git_repo' ? t('datasource.gitRepo.manual') : syncModeLabel(ds.sync_mode) }}
               <span class="ds-card__sep">·</span>
               <span class="ds-card__status" :class="`ds-card__status--${ds.status}`">
                 <span class="ds-status-dot" aria-hidden="true" />
                 {{ statusLabel(ds.status) }}
               </span>
             </p>
-            <p class="ds-card__detail">
+            <p v-if="ds.type === 'git_repo'" class="ds-card__detail" :title="t('datasource.gitRepo.preview')">
+              {{ t('datasource.gitRepo.preview') }}
+            </p>
+            <p v-else class="ds-card__detail">
               {{ scheduleLabel(ds.sync_schedule) }}
               <span class="ds-card__sep">·</span>
               <t-tooltip :content="lastSyncFullTime(ds)" :disabled="!lastSyncFullTime(ds)">

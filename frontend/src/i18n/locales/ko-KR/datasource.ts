@@ -658,6 +658,18 @@ export default {
     connectionFailed: '연결 실패',
     isRequired: '은(는) 필수입니다',
     credentialsLabel: '자격 증명',
+    gitRepo: {
+      manual: '수동 동기화만 가능',
+      provider: '서비스 제공자',
+      url: '저장소 URL (HTTPS)',
+      branch: '짧은 브랜치 이름',
+      authorize: '브랜치 전체 스냅샷의 캐싱을 허용하며 대상 지식 베이스의 모든 독자에게 접근 권한이 있음을 확인했습니다.',
+      token: '읽기 전용 액세스 토큰 (공개 저장소는 생략 가능)',
+      readOnly: '이 토큰에 저장소 읽기 권한만 있음을 Git 서버에서 확인했습니다.',
+      preview: '수동 동기화에는 미리보기 확인이 필요합니다. G03에서 미리보기가 활성화될 때까지 동기화할 수 없습니다.',
+      requiresPreview: '동기화 전 미리보기 확인 필요',
+      saved: 'Git 저장소 설정을 저장했습니다',
+    },
     gitlab: {
       baseUrl: 'GitLab URL',
       accessToken: '개인 액세스 토큰',
@@ -880,6 +892,7 @@ export default {
       dingtalk: 'DingTalk 지식베이스의 온라인 문서 동기화',
       ima: 'Tencent IMA 지식베이스에서 문서, 노트 및 파일 동기화 (AI 세션과 동영상 분석은 지원되지 않음)',
       rss: 'RSS / Atom 피드에서 글 동기화',
+      git_repo: 'Gitea 또는 GitLab 저장소의 브랜치 하나 연결',
       gitlab: 'GitLab 프로젝트의 파일 동기화',
       nextcloud: 'WebDAV로 Nextcloud 폴더와 파일 동기화',
       seafile: 'Seafile 라이브러리의 폴더와 파일 동기화'
@@ -896,6 +909,7 @@ export default {
       dingtalk: 'DingTalk 문서',
       ima: 'Tencent IMA',
       rss: 'RSS / Atom 피드',
+      git_repo: 'Git 저장소',
       gitlab: 'GitLab',
       nextcloud: 'Nextcloud',
       seafile: 'Seafile'

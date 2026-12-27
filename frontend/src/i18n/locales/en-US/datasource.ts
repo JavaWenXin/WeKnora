@@ -403,6 +403,18 @@ export default {
     connectionFailed: 'Connection failed',
     isRequired: 'is required',
     credentialsLabel: 'credentials',
+    gitRepo: {
+      manual: 'Manual sync only',
+      provider: 'Provider',
+      url: 'Repository URL (HTTPS)',
+      branch: 'Short branch name',
+      authorize: 'I authorize caching the entire branch snapshot and confirm all readers of the target knowledge base have access.',
+      token: 'Read-only access token (optional for public repositories)',
+      readOnly: 'I verified on the Git server that this token only grants read access to the repository.',
+      preview: 'Manual sync requires a confirmed preview. Sync is unavailable until G03 enables previews.',
+      requiresPreview: 'Preview required before sync',
+      saved: 'Git repository settings saved',
+    },
     gitlab: {
       baseUrl: 'GitLab URL',
       accessToken: 'Personal access token',
@@ -538,6 +550,7 @@ export default {
       dingtalk: 'DingTalk Docs',
       rss: 'RSS / Atom Feed',
       ima: 'Tencent IMA',
+      git_repo: 'Git repository',
       gitlab: 'GitLab',
       nextcloud: 'Nextcloud',
       seafile: 'Seafile'
@@ -554,6 +567,7 @@ export default {
       dingtalk: 'Sync online documents from DingTalk knowledge bases',
       rss: 'Sync articles from RSS / Atom feeds',
       ima: 'Sync documents, notes and files from Tencent IMA knowledge bases (AI sessions and video parses are not supported)',
+      git_repo: 'Connect one branch of a Gitea or GitLab repository',
       gitlab: 'Sync files from GitLab projects',
       nextcloud: 'Sync folders and files from Nextcloud over WebDAV',
       seafile: 'Sync folders and files from Seafile libraries'

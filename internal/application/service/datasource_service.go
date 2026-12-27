@@ -27,6 +27,7 @@ import (
 
 // DataSourceService implements the DataSourceService interface
 type DataSourceService struct {
+	gitCache          GitSnapshotCache
 	dsRepo            interfaces.DataSourceRepository
 	syncLogRepo       interfaces.SyncLogRepository
 	knowledgeService  interfaces.KnowledgeService
@@ -51,8 +52,10 @@ func NewDataSourceService(
 	tenantRepo interfaces.TenantRepository,
 	tagService interfaces.KnowledgeTagService,
 	audit interfaces.AuditLogService,
+	gitCache GitSnapshotCache,
 ) interfaces.DataSourceService {
 	return &DataSourceService{
+		gitCache:          gitCache,
 		dsRepo:            dsRepo,
 		syncLogRepo:       syncLogRepo,
 		knowledgeService:  knowledgeService,
@@ -71,8 +74,10 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 	if ds == nil {
 		return nil, datasource.ErrDataSourceInvalid
 	}
-	if err := datasource.ValidateSyncSchedule(ds.SyncSchedule); err != nil {
-		return nil, err
+	if ds.Type != types.ConnectorTypeGitRepo {
+		if err := datasource.ValidateSyncSchedule(ds.SyncSchedule); err != nil {
+			return nil, err
+		}
 	}
 
 	// Validate knowledge base exists
@@ -84,19 +89,28 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 		return nil, datasource.ErrKnowledgeBaseNotFound
 	}
 
-	// Validate connector type
-	_, err = s.connectorRegistry.Get(ds.Type)
-	if err != nil {
-		return nil, err
-	}
-
-	// Validate configuration
-	if cfg, err := ds.ParseConfig(); err == nil && cfg != nil {
+	if ds.Type == types.ConnectorTypeGitRepo {
+		if err := checkGitAccess(ctx, ds, kb); err != nil {
+			return nil, err
+		}
+		if err := validateGitInput(ds); err != nil {
+			return nil, err
+		}
+		var cfg types.DataSourceConfig
+		if ds.ID != "" || json.Unmarshal(ds.Config, &cfg) != nil {
+			return nil, datasource.ErrInvalidConfig
+		}
+		ds.Config, err = encodeGitConfig(ds.Name, &cfg)
+		if err != nil {
+			return nil, err
+		}
+	} else if cfg, err := ds.ParseConfig(); err == nil && cfg != nil {
 		cfg.StripNonSecretCredentials(ds.Type)
 		if blob, err := cfg.ToJSON(); err == nil {
 			ds.Config = blob
 		}
 	}
+
 	if err := s.validateDataSourceConfig(ctx, ds, ds.Status == types.DataSourceStatusPaused); err != nil {
 		return nil, err
 	}
@@ -107,6 +121,12 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 		return nil, err
 	}
 
+	if ds.Type == types.ConnectorTypeGitRepo {
+		ds, err = s.readGitSource(ctx, ds.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Register cron schedule if configured
 	if ds.SyncSchedule != "" && ds.Status == types.DataSourceStatusActive {
 		if err := s.scheduler.AddOrUpdate(ds); err != nil {
@@ -127,6 +147,11 @@ func (s *DataSourceService) GetDataSource(ctx context.Context, id string) (*type
 	if err != nil {
 		return nil, err
 	}
+	if ds.Type == types.ConnectorTypeGitRepo {
+		if err := s.authorizeGitSource(ctx, ds); err != nil {
+			return nil, err
+		}
+	}
 	return ds, nil
 }
 
@@ -139,14 +164,28 @@ func (s *DataSourceService) ListDataSources(ctx context.Context, kbID string) ([
 	}
 
 	// Attach latest sync log to each data source
+	visible := make([]*types.DataSource, 0, len(dataSources))
+	var kb *types.KnowledgeBase
 	for _, ds := range dataSources {
+		if ds.Type == types.ConnectorTypeGitRepo {
+			if kb == nil {
+				kb, err = s.kbService.GetKnowledgeBaseByID(ctx, kbID)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if ds.KnowledgeBaseID != kbID || checkGitAccess(ctx, ds, kb) != nil {
+				continue
+			}
+		}
+		visible = append(visible, ds)
 		log, _ := s.syncLogRepo.FindLatest(ctx, ds.ID)
 		if log != nil {
 			ds.LatestSyncLog = log
 		}
 	}
 
-	return dataSources, nil
+	return visible, nil
 }
 
 // UpdateDataSource updates an existing data source
@@ -172,7 +211,7 @@ func (s *DataSourceService) updateDataSource(
 	}
 
 	// Verify data source exists
-	existing, err := s.dsRepo.FindByID(ctx, ds.ID)
+	existing, err := s.GetDataSource(ctx, ds.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +229,17 @@ func (s *DataSourceService) updateDataSource(
 	if ds.TenantID != existing.TenantID {
 		return nil, datasource.ErrDataSourceInvalid
 	}
-	if err := datasource.ValidateSyncSchedule(ds.SyncSchedule); err != nil {
+	if existing.Type == types.ConnectorTypeGitRepo || ds.Type == types.ConnectorTypeGitRepo {
+		if err := validateGitInput(ds); err != nil {
+			return nil, err
+		}
+		if slices.Contains(fields, "config") {
+			return nil, datasource.ErrInvalidConfig
+		}
+		if err := prepareGitEdit(existing, ds, before != nil); err != nil {
+			return nil, err
+		}
+	} else if err := datasource.ValidateSyncSchedule(ds.SyncSchedule); err != nil {
 		return nil, err
 	}
 
@@ -200,7 +249,7 @@ func (s *DataSourceService) updateDataSource(
 	// passes one so we can spot them and migrate later. Non-credential
 	// fields of Config (Type / ResourceIDs / Settings) flow through.
 	var mergedCfg, existingParsedCfg *types.DataSourceConfig
-	if len(ds.Config) > 0 {
+	if existing.Type != types.ConnectorTypeGitRepo && len(ds.Config) > 0 {
 		incomingCfg, parseIncErr := ds.ParseConfig()
 		existingCfg, parseExErr := existing.ParseConfig()
 		if parseIncErr == nil && parseExErr == nil && incomingCfg != nil {
@@ -261,7 +310,12 @@ func (s *DataSourceService) updateDataSource(
 		return nil, err
 	}
 
-	if before != nil {
+	if existing.Type == types.ConnectorTypeGitRepo {
+		ds, err = s.readGitSource(ctx, ds.ID)
+		if err != nil {
+			return nil, err
+		}
+	} else if before != nil {
 		// Schedule from current persisted status, never the handler's stale snapshot.
 		ds, err = s.dsRepo.FindByID(ctx, ds.ID)
 		if err != nil {
@@ -291,9 +345,15 @@ func (s *DataSourceService) UpdateDataSourceCredentials(
 	if id == "" {
 		return nil, datasource.ErrDataSourceInvalid
 	}
-	existing, err := s.dsRepo.FindByID(ctx, id)
+	existing, err := s.GetDataSource(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if existing.Type == types.ConnectorTypeGitRepo {
+		if len(credentials) == 0 {
+			return nil, datasource.ErrInvalidConfig
+		}
+		return s.saveGitCredentials(ctx, existing, credentials)
 	}
 	parsed, err := existing.ParseConfig()
 	if err != nil {
@@ -350,8 +410,12 @@ func (s *DataSourceService) ClearDataSourceCredentials(ctx context.Context, id s
 	if id == "" {
 		return datasource.ErrDataSourceInvalid
 	}
-	existing, err := s.dsRepo.FindByID(ctx, id)
+	existing, err := s.GetDataSource(ctx, id)
 	if err != nil {
+		return err
+	}
+	if existing.Type == types.ConnectorTypeGitRepo {
+		_, err = s.saveGitCredentials(ctx, existing, nil)
 		return err
 	}
 	parsed, err := existing.ParseConfig()
@@ -389,12 +453,30 @@ func (s *DataSourceService) ClearDataSourceCredentials(ctx context.Context, id s
 // DeleteDataSource deletes a data source (soft delete)
 func (s *DataSourceService) DeleteDataSource(ctx context.Context, id string) error {
 	// Verify data source exists
-	existing, err := s.dsRepo.FindByID(ctx, id)
+	existing, err := s.GetDataSource(ctx, id)
 	if err != nil {
 		return err
 	}
 
-	if err := s.dsRepo.Delete(ctx, id); err != nil {
+	if existing.Type == types.ConnectorTypeGitRepo {
+		if err := s.checkGitUnlink(ctx, existing); err != nil {
+			return err
+		}
+	}
+	remove := func(ctx context.Context) error { return s.dsRepo.Delete(ctx, id) }
+	if existing.Type == types.ConnectorTypeGitRepo && s.gitCache != nil {
+		if existing.ID != id {
+			return datasource.ErrInvalidConfig
+		}
+		var cfg types.DataSourceConfig
+		if json.Unmarshal(existing.Config, &cfg) != nil {
+			return datasource.ErrInvalidConfig
+		}
+		err = s.gitCache.Unlink(ctx, existing.TenantID, existing.ID, &cfg, remove)
+	} else {
+		err = remove(ctx)
+	}
+	if err != nil {
 		logger.Errorf(ctx, "failed to delete data source: %v", err)
 		return err
 	}
@@ -419,6 +501,9 @@ func (s *DataSourceService) ValidateConnection(ctx context.Context, dsID string)
 	ds, err := s.GetDataSource(ctx, dsID)
 	if err != nil {
 		return err
+	}
+	if ds.Type == types.ConnectorTypeGitRepo {
+		return s.validateDataSourceConfig(ctx, ds, false)
 	}
 	if ds.Type == types.ConnectorTypeWecomDrive && ds.Status == types.DataSourceStatusPaused {
 		// A failed check and subsequent recovery must not resume a paused source.
@@ -472,6 +557,9 @@ func (s *DataSourceService) resourceConnector(
 	if err != nil {
 		return nil, nil, err
 	}
+	if ds.Type == types.ConnectorTypeGitRepo {
+		return nil, nil, datasource.ErrGitPreviewRequired
+	}
 	connector, err := s.connectorRegistry.Get(ds.Type)
 	if err != nil {
 		return nil, nil, err
@@ -524,13 +612,12 @@ func (s *DataSourceService) ListAvailableResources(
 func (s *DataSourceService) ResolveResourceAncestors(
 	ctx context.Context, dsID string, resourceIDs []string,
 ) ([]string, error) {
-	if len(resourceIDs) == 0 {
-		return []string{}, nil
-	}
-
 	connector, config, err := s.resourceConnector(ctx, dsID)
 	if err != nil {
 		return nil, err
+	}
+	if len(resourceIDs) == 0 {
+		return []string{}, nil
 	}
 	ancestors, err := connector.ResolveResourceAncestors(ctx, config, resourceIDs)
 	if err != nil {
@@ -548,6 +635,9 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 		return nil, err
 	}
 
+	if ds.Type == types.ConnectorTypeGitRepo {
+		return nil, datasource.ErrGitPreviewRequired
+	}
 	if ds.Status != types.DataSourceStatusActive &&
 		ds.Status != types.DataSourceStatusError &&
 		ds.Status != types.DataSourceStatusPaused {
@@ -638,6 +728,15 @@ func (s *DataSourceService) ResumeDataSource(ctx context.Context, id string) err
 	if err != nil {
 		return err
 	}
+	if ds.Type == types.ConnectorTypeGitRepo {
+		if err := checkGitManual(ds); err != nil {
+			return err
+		}
+		cfg, err := ds.ParseConfig()
+		if err != nil || validateGitConfig(ds.Name, cfg) != nil {
+			return datasource.ErrInvalidConfig
+		}
+	}
 	if err := datasource.ValidateSyncSchedule(ds.SyncSchedule); err != nil {
 		return err
 	}
@@ -666,6 +765,9 @@ func (s *DataSourceService) ResumeDataSource(ctx context.Context, id string) err
 
 // GetSyncLogs retrieves sync history for a data source
 func (s *DataSourceService) GetSyncLogs(ctx context.Context, dsID string, limit int, offset int) ([]*types.SyncLog, error) {
+	if _, err := s.GetDataSource(ctx, dsID); err != nil {
+		return nil, err
+	}
 	logs, err := s.syncLogRepo.FindByDataSource(ctx, dsID, limit, offset)
 	if err != nil {
 		logger.Errorf(ctx, "failed to get sync logs: %v", err)
@@ -678,6 +780,9 @@ func (s *DataSourceService) GetSyncLogs(ctx context.Context, dsID string, limit 
 func (s *DataSourceService) GetSyncLog(ctx context.Context, syncLogID string) (*types.SyncLog, error) {
 	log, err := s.syncLogRepo.FindByID(ctx, syncLogID)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := s.GetDataSource(ctx, log.DataSourceID); err != nil {
 		return nil, err
 	}
 	return log, nil
@@ -735,7 +840,16 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 	}
 
 	// Get data source
-	ds, err := s.GetDataSource(ctx, payload.DataSourceID)
+	if syncLog.DataSourceID != payload.DataSourceID || syncLog.TenantID != payload.TenantID {
+		return fmt.Errorf("sync identity mismatch: %w", asynq.SkipRetry)
+	}
+	ds, err := s.dsRepo.FindByID(ctx, payload.DataSourceID)
+	if err == nil && ds.Type == types.ConnectorTypeGitRepo {
+		if ds.TenantID != payload.TenantID {
+			return fmt.Errorf("sync tenant mismatch: %w", asynq.SkipRetry)
+		}
+		return fmt.Errorf("%w: %w", datasource.ErrGitPreviewRequired, asynq.SkipRetry)
+	}
 	sourceMissing := errors.Is(err, datasource.ErrDataSourceNotFound)
 	if err != nil && !sourceMissing {
 		return fmt.Errorf("read data source for sync: %w", err)
@@ -1856,6 +1970,9 @@ func allFetchedItemsFailedError(result *types.SyncResult, nonBlockingFailures in
 
 // ValidateCredentials tests connectivity using raw credentials without persisting anything.
 func (s *DataSourceService) ValidateCredentials(ctx context.Context, connectorType string, credentials map[string]interface{}) error {
+	if connectorType == types.ConnectorTypeGitRepo {
+		return datasource.ErrInvalidConfig
+	}
 	connector, err := s.connectorRegistry.Get(connectorType)
 	if err != nil {
 		return err
@@ -1880,6 +1997,15 @@ func (s *DataSourceService) validateDataSourceConfig(ctx context.Context, ds *ty
 		return datasource.ErrInvalidConfig
 	}
 
+	if ds.Type == types.ConnectorTypeGitRepo {
+		if err := checkGitManual(ds); err != nil {
+			return err
+		}
+		if err := validateGitConfig(ds.Name, config); err != nil {
+			return err
+		}
+		return connector.Validate(ctx, config)
+	}
 	if draft && config != nil && len(config.ResourceIDs) == 0 {
 		return datasource.ValidateCredentials(ctx, connector, config)
 	}

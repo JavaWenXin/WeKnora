@@ -658,6 +658,18 @@ export default {
     connectionFailed: '連結失敗',
     isRequired: '為必填項',
     credentialsLabel: '憑證',
+    gitRepo: {
+      manual: '僅手動同步',
+      provider: '服務商',
+      url: '儲存庫網址（HTTPS）',
+      branch: '分支短名',
+      authorize: '我確認允許快取此分支的完整快照，目標知識庫的所有讀者均已取得存取授權。',
+      token: '唯讀存取權杖（公開儲存庫可留空）',
+      readOnly: '我已在 Git 伺服器核實此權杖僅有儲存庫讀取權限。',
+      preview: '手動同步前須確認預覽。G03 開放預覽前無法同步。',
+      requiresPreview: '同步前需確認預覽',
+      saved: 'Git 儲存庫設定已儲存',
+    },
     gitlab: {
       baseUrl: 'GitLab 地址',
       accessToken: '個人存取權杖',
@@ -880,6 +892,7 @@ export default {
       dingtalk: '同步釘釘知識庫中的線上文件',
       ima: '同步騰訊 IMA 知識庫中的文件、筆記與檔案（暫不支援 AI 會話與影片解析）',
       rss: '同步 RSS / Atom 訂閱源中的文章',
+      git_repo: '綁定 Gitea 或 GitLab 儲存庫的一個分支',
       gitlab: '同步 GitLab 專案中的檔案',
       nextcloud: '透過 WebDAV 同步 Nextcloud 中的資料夾與檔案',
       seafile: '同步 Seafile 資料庫中的目錄與檔案'
@@ -896,6 +909,7 @@ export default {
       dingtalk: '釘釘文件',
       ima: '騰訊 IMA',
       rss: 'RSS / Atom 訂閱',
+      git_repo: 'Git 儲存庫',
       gitlab: 'GitLab',
       nextcloud: 'Nextcloud',
       seafile: 'Seafile'
