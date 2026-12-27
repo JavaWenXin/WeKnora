@@ -162,6 +162,51 @@ export function resolveResourceAncestors(id: string, resourceIds: string[]) {
   return post(`/api/v1/datasource/${id}/resource-ancestors`, { resource_ids: resourceIds }, { timeout: 120000 })
 }
 
+export type GitChangeKind = 'added' | 'updated' | 'unchanged' | 'pending_disable' | 'conflict' | 'skipped'
+
+export interface GitPreview {
+  id: string
+  expires_at: string
+  rules_digest: string
+  sha: string
+  include: string[]
+  exclude: string[] | null
+  unmatched_include: string[] | null
+  unmatched_exclude: string[] | null
+  zero_matches: boolean
+  confirmable: boolean
+  counts: Record<GitChangeKind, number>
+  changes: { path: string; kind: GitChangeKind; reason?: string; blob_id?: string; size: number; binding_version?: number }[]
+  page: number
+  page_size: number
+  total: number
+}
+
+export interface GitPreviewTask {
+  id: string
+  preview_id: string
+  status: 'pending'
+  confirm_removal: boolean
+  created_at: string
+}
+
+function gitPreviewsPath(id: string) {
+  return `/api/v1/datasource/${encodeURIComponent(id)}/git/previews`
+}
+
+export function previewGit(id: string, include: string[], exclude: string[]): Promise<GitPreview> {
+  return post<GitPreview>(gitPreviewsPath(id), { include, exclude }, { timeout: 120000 })
+}
+
+export function getGitPreview(id: string, previewID: string, page: number): Promise<GitPreview> {
+  return get<GitPreview>(`${gitPreviewsPath(id)}/${encodeURIComponent(previewID)}?page=${page}`)
+}
+
+export function confirmGit(id: string, previewID: string, confirmRemoval: boolean): Promise<GitPreviewTask> {
+  return post<GitPreviewTask>(`${gitPreviewsPath(id)}/${encodeURIComponent(previewID)}/confirm`,
+    { confirm_removal: confirmRemoval }, { timeout: 120000 })
+}
+
 export function triggerSync(id: string) {
   return post(`/api/v1/datasource/${id}/sync`, {})
 }

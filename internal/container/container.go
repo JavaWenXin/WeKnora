@@ -2235,7 +2235,7 @@ func initGitSnapshotCache(cleaner interfaces.ResourceCleaner) (service.GitSnapsh
 		return nil, nil
 	}
 	cache, err := gitRepoConnector.NewSnapshotCache(gitRepoConnector.CacheOptions{
-		Root: root, MaxBytes: 256 << 20, MaxTransfer: 32 << 20, MaxExpanded: 96 << 20, MaxEntries: 20000,
+		Root: root, MaxBytes: 256 << 20, MaxTransfer: 32 << 20, MaxExpanded: 96 << 20, MaxEntries: types.GitPreviewEntryLimit,
 		Timeout: 90 * time.Second, Idle: 15 * time.Minute,
 	})
 	if err != nil {

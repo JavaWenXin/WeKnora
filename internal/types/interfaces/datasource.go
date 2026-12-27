@@ -9,6 +9,9 @@ import (
 
 // DataSourceService defines the interface for data source management operations
 type DataSourceService interface {
+	PreviewGit(ctx context.Context, id string, include, exclude []string) (*types.GitPreview, error)
+	GetGitPreview(ctx context.Context, id, previewID string) (*types.GitPreview, error)
+	ConfirmGit(ctx context.Context, id, previewID string, confirmRemoval bool) (*types.GitPreviewTask, error)
 	// CreateDataSource creates a new data source configuration
 	CreateDataSource(ctx context.Context, ds *types.DataSource) (*types.DataSource, error)
 
@@ -86,6 +89,14 @@ type DataSourceService interface {
 
 	// ProcessSync handles the actual sync operation (called by asynq task)
 	ProcessSync(ctx context.Context, task *asynq.Task) error
+}
+
+type GitPreviewRepository interface {
+	CheckGitPreviewMember(ctx context.Context, tenant uint64, user string) error
+	ReadGitBindings(ctx context.Context, tenant uint64, kb, source string) ([]types.GitBinding, error)
+	SaveGitPreview(ctx context.Context, p *types.GitPreview) error
+	LoadGitPreview(ctx context.Context, scope *types.GitPreview) (*types.GitPreview, *types.GitPreviewTask, error)
+	ConsumeGitPreview(ctx context.Context, p *types.GitPreview, confirmRemoval bool, validate func(*types.DataSource, []types.GitBinding) error) (*types.GitPreviewTask, error)
 }
 
 // DataSourceRepository defines database access patterns for data sources

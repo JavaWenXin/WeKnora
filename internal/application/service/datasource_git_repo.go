@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/datasource"
+	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/utils"
 )
@@ -187,23 +188,43 @@ func (s *DataSourceService) ValidateGitCredentials(ctx context.Context, kbID str
 }
 
 type GitSnapshotCache interface {
+	ReadManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64) (gitrepo.ManifestResult, error)
+	WithManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64, use func(context.Context, gitrepo.ManifestResult) error) error
 	Unlink(ctx context.Context, tenant uint64, source string, cfg *types.DataSourceConfig, remove func(context.Context) error) error
 	WithSnapshot(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), use func(ctx context.Context, dir, sha string) error) error
 }
 
 func (s *DataSourceService) WithGitSnapshot(ctx context.Context, id string, use func(ctx context.Context, dir, sha string) error) error {
-	ds, err := s.readGitSource(ctx, id)
+	if use == nil {
+		return datasource.ErrInvalidConfig
+	}
+	source, err := s.gitSource(ctx, id)
 	if err != nil {
 		return err
 	}
-	if ds.Type != types.ConnectorTypeGitRepo || ds.ID != id || s.gitCache == nil || use == nil {
-		return datasource.ErrInvalidConfig
+	return s.gitCache.WithSnapshot(ctx, source.tenant, id, source.load, use)
+}
+
+type gitSourceLoader struct {
+	tenant  uint64
+	load    func(context.Context) (*types.DataSourceConfig, error)
+	current *types.DataSource
+}
+
+func (s *DataSourceService) gitSource(ctx context.Context, id string) (*gitSourceLoader, error) {
+	ds, err := s.readGitSource(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if ds.Type != types.ConnectorTypeGitRepo || ds.ID != id || s.gitCache == nil {
+		return nil, datasource.ErrInvalidConfig
 	}
 	cfg, err := ds.ParseConfig()
 	if err != nil || validateGitConfig(ds.Name, cfg) != nil {
-		return datasource.ErrInvalidConfig
+		return nil, datasource.ErrInvalidConfig
 	}
-	load := func(ctx context.Context) (*types.DataSourceConfig, error) {
+	source := &gitSourceLoader{tenant: ds.TenantID}
+	source.load = func(ctx context.Context) (*types.DataSourceConfig, error) {
 		current, err := s.readGitSource(ctx, id)
 		if err != nil {
 			return nil, err
@@ -215,7 +236,8 @@ func (s *DataSourceService) WithGitSnapshot(ctx context.Context, id string, use 
 		if err != nil || validateGitConfig(current.Name, fresh) != nil || !reflect.DeepEqual(fresh.Settings, cfg.Settings) {
 			return nil, datasource.ErrInvalidConfig
 		}
+		source.current = current
 		return fresh, nil
 	}
-	return s.gitCache.WithSnapshot(ctx, ds.TenantID, ds.ID, load, use)
+	return source, nil
 }
