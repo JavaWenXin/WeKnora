@@ -395,6 +395,13 @@ func (s snapshot) withSnapshot(ctx context.Context, key cacheKey, inspect inspec
 			return err
 		}
 		fresh = err != nil
+		// 仅释放校验和损坏的缓存；分支切换时仍保留可用于已确认提交的旧包。
+		if errors.Is(err, errPackChecksum) {
+			if err = os.Remove(path); err != nil {
+				return err
+			}
+			s.free += int64(len(data))
+		}
 	}
 	if fresh {
 		if err = ctx.Err(); err != nil {
@@ -457,9 +464,10 @@ func (s snapshot) inspect(ctx context.Context, data []byte, dir string, inspect 
 }
 
 var (
-	errPack       = errors.New("invalid git snapshot")
-	errQuota      = errors.New("git snapshot quota exceeded")
-	errCacheWrite = errors.New("cannot write git snapshot tree")
+	errPack         = errors.New("invalid git snapshot")
+	errPackChecksum = fmt.Errorf("%w: invalid checksum", errPack)
+	errQuota        = errors.New("git snapshot quota exceeded")
+	errCacheWrite   = errors.New("cannot write git snapshot tree")
 )
 
 type gitObject struct {
@@ -486,15 +494,18 @@ func (w *objectWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
-func (s snapshot) unpack(ctx context.Context, data []byte) (*objectMap, error) {
-	// A damaged header must not turn a recoverable cache miss into a quota error.
+func validPackChecksum(data []byte) bool {
 	end := len(data) - sha1.Size
 	if end < 12 {
-		return nil, errPack
+		return false
 	}
 	sum := sha1.Sum(data[:end])
-	if !bytes.Equal(sum[:], data[end:]) {
-		return nil, errPack
+	return bytes.Equal(sum[:], data[end:])
+}
+
+func (s snapshot) unpack(ctx context.Context, data []byte) (*objectMap, error) {
+	if !validPackChecksum(data) {
+		return nil, errPackChecksum
 	}
 	scan := packfile.NewScanner(bytes.NewReader(data))
 	_, n, err := scan.Header()

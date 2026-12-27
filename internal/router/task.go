@@ -61,9 +61,11 @@ type AsynqTaskParams struct {
 // SIGTERM so workers stop claiming new Redis tasks during HTTP drain) with
 // parallel graceful Shutdown during ResourceCleaner execution.
 type AsynqController struct {
-	mu      sync.Mutex
-	pools   []namedAsynqServer
-	stopped bool
+	mu             sync.Mutex
+	pools          []namedAsynqServer
+	stopped        bool
+	cancelRecovery context.CancelFunc
+	recoveryWG     sync.WaitGroup
 }
 
 // NewAsynqController returns an empty controller ready to bind started pools.
@@ -71,12 +73,12 @@ func NewAsynqController() *AsynqController {
 	return &AsynqController{}
 }
 
-func (c *AsynqController) setPools(pools []namedAsynqServer) {
-	if c == nil {
-		return
-	}
+func (c *AsynqController) setPools(pools []namedAsynqServer, ds interfaces.DataSourceService) {
 	c.mu.Lock()
-	c.pools = append([]namedAsynqServer(nil), pools...)
+	c.pools = append(c.pools, pools...)
+	if !c.stopped && c.cancelRecovery == nil {
+		c.cancelRecovery = startGitRecovery(ds, &c.recoveryWG)
+	}
 	c.mu.Unlock()
 }
 
@@ -94,6 +96,9 @@ func (c *AsynqController) Stop() {
 		return
 	}
 	c.stopped = true
+	if c.cancelRecovery != nil {
+		c.cancelRecovery()
+	}
 	pools := append([]namedAsynqServer(nil), c.pools...)
 	c.mu.Unlock()
 
@@ -462,12 +467,21 @@ func RunAsynqServer(params AsynqTaskParams) (*asynq.ServeMux, error) {
 		}
 		started = append(started, p)
 	}
-	if params.Controller != nil {
-		params.Controller.setPools(started)
+	if len(started) == 0 {
+		return mux, nil
 	}
-	if params.ResourceCleaner != nil && len(started) > 0 {
+	controller := params.Controller
+	if controller == nil && params.ResourceCleaner != nil {
+		controller = NewAsynqController()
+	}
+	if controller != nil {
+		controller.setPools(started, params.DataSourceService)
+	}
+	if params.ResourceCleaner != nil {
 		params.ResourceCleaner.RegisterWithName("AsynqServers", func() error {
+			controller.Stop()
 			shutdownAsynqServers(started)
+			controller.recoveryWG.Wait()
 			return nil
 		})
 	}

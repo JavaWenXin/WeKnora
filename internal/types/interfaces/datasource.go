@@ -10,6 +10,7 @@ import (
 // DataSourceService defines the interface for data source management operations
 type DataSourceService interface {
 	PublishGit(context.Context, string, string, bool) (*types.GitPreviewTask, error)
+	RetryGit(context.Context, string, string, int, int) (*types.GitPreviewTask, error)
 	GetGitTask(context.Context, string, string, int, int) (*types.GitTaskView, error)
 	ProcessGitPublication(context.Context, *asynq.Task) error
 	PreviewGit(ctx context.Context, id string, include, exclude []string, createSeparate ...string) (*types.GitPreview, error)
@@ -105,7 +106,7 @@ type GitPublicationRepository interface {
 }
 
 type GitPreviewRepository interface {
-	ReadGitDocuments(ctx context.Context, tenant uint64, kb string) (types.GitDocuments, error)
+	ReadGitDocuments(ctx context.Context, ds *types.DataSource, bindings []types.GitBinding) (types.GitDocuments, error)
 	CheckGitPreviewMember(ctx context.Context, tenant uint64, user string) error
 	ReadGitBindings(ctx context.Context, tenant uint64, kb, source string) ([]types.GitBinding, error)
 	SaveGitPreview(ctx context.Context, p *types.GitPreview) error

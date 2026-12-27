@@ -11,20 +11,56 @@ var ErrGitPreviewInvalid = errors.New("git preview is stale or incomplete")
 var ErrGitRemovalRequired = errors.New("pending disable requires explicit confirmation")
 
 type GitPublishResult struct {
-	TaskID       string `json:"-"`
-	Ordinal      int    `json:"-"`
-	Status       string `json:"status"`
-	Reason       string `json:"reason,omitempty"`
-	KnowledgeID  string `json:"knowledge_id,omitempty"`
-	PublishedSHA string `json:"published_sha,omitempty"`
-	SourceURL    string `json:"source_url,omitempty"`
-	IntentID     string `json:"-"`
-	ExternalID   string `json:"-"`
-	PreviousID   string `json:"-"`
-	Attempt      int    `json:"attempt,omitempty"`
-	GitChange    `gorm:"-"`
+	FailedVersion        string `json:"-"`
+	TaskID               string `json:"-"`
+	Ordinal              int    `json:"ordinal"`
+	Retryable            bool   `json:"retryable" gorm:"-"`
+	RetrievalInterrupted bool   `json:"retrieval_interrupted" gorm:"-"`
+	Status               string `json:"status"`
+	Reason               string `json:"reason,omitempty"`
+	KnowledgeID          string `json:"knowledge_id,omitempty"`
+	PublishedSHA         string `json:"published_sha,omitempty"`
+	SourceURL            string `json:"source_url,omitempty"`
+	IntentID             string `json:"-"`
+	ExternalID           string `json:"-"`
+	PreviousID           string `json:"-"`
+	Attempt              int    `json:"attempt,omitempty"`
+	GitChange            `gorm:"-"`
 }
+
+func (r GitChange) RepairTarget() bool {
+	return r.Kind == GitConflict && (r.Reason == "target_missing" || r.Reason == "target_unhealthy") && len(r.BlobID) == 40 && len(r.FileHash) == 32 && r.BindingVersion > 0
+}
+
+func (r GitPublishResult) RetryReason() string {
+	if r.Reason == "submission_failed" || r.Reason == "invalid_content" {
+		if r.FailedVersion != "" && r.IntentID != "" && r.Attempt > 0 {
+			return "native_failed"
+		}
+		if r.RepairTarget() && r.IntentID == "" && r.Attempt > 0 {
+			return r.GitChange.Reason
+		}
+	}
+	return r.Reason
+}
+
+func (r GitPublishResult) CanRetry() bool {
+	if r.Status != "failed" || (r.Kind != GitAdded && r.Kind != GitUpdated && !r.RepairTarget()) {
+		return false
+	}
+	switch r.RetryReason() {
+	case "native_failed":
+		return r.KnowledgeID != "" && r.IntentID != "" && r.ExternalID != "" && r.Attempt > 0
+	case "target_missing", "target_unhealthy":
+		return r.RepairTarget() && r.RetryReason() == r.GitChange.Reason && r.KnowledgeID != "" && r.IntentID == ""
+	case "write_rejected", "submission_failed", "claim_failed", "invalid_content":
+		return r.IntentID == "" && (r.RecoveryTaskID != "" || r.Attempt == 0 && (r.KnowledgeID == "" || r.RepairTarget()))
+	}
+	return false
+}
+
 type GitTaskView struct {
+	PreviousFailedPreviewID string `json:"previous_failed_preview_id,omitempty"`
 	GitPreviewTask
 	SHA      string             `json:"sha"`
 	Results  []GitPublishResult `json:"results"`
@@ -37,7 +73,7 @@ type GitPreviewTask struct {
 	ChangeCount        int    `json:"-" gorm:"<-:create"`
 	PublicationVersion int    `json:"-" gorm:"<-:create"`
 	ScopeDigest        string `json:"-" gorm:"<-:create"`
-	Generation         int    `json:"-"`
+	Generation         int    `json:"generation"`
 	APIKeyID           uint64 `json:"-"`
 
 	ID             string    `json:"id"`
@@ -64,23 +100,30 @@ var ErrGitProcessing = errors.New("git native processing incomplete")
 var ErrGitClaimInvalid = errors.New("invalid git publication claim")
 
 type GitClaim struct {
+	ReplacementID                                                    string
+	Missing                                                          bool
+	TaskID                                                           string
+	Generation                                                       int
 	TargetUpdatedAt                                                  time.Time
 	TenantID                                                         uint64
 	KnowledgeBaseID, DataSourceID, ExternalID, IntentID, KnowledgeID string
 }
 
 type GitDocuments struct {
+	Recoveries    map[string]GitPublishResult
 	Names, Hashes map[string]bool
 	External      map[string][]string
 	ByID          map[string]GitDocument
 }
 type GitDocument struct {
-	EditedChunks, ManuallyEdited             bool
-	SourceID, ExternalID, FileHash, FileName string
-	UpdatedAt                                time.Time
+	EditedChunks, ManuallyEdited, Healthy                           bool
+	Channel, PublishedSHA, BlobID, SourceURL, RepoURL, Branch, Path string
+	SourceID, ExternalID, FileHash, FileName                        string
+	UpdatedAt                                                       time.Time
 }
 
 type GitBinding struct {
+	FingerprintVerified                          bool `json:"-" gorm:"-"`
 	SourceURL                                    string
 	TargetVersion                                string
 	ExternalID, IntentID, FileHash, PublishedSHA string
@@ -95,6 +138,7 @@ type GitBinding struct {
 }
 
 type GitChange struct {
+	RecoveryTaskID string `json:"recovery_task_id,omitempty"`
 	FileHash       string `json:"file_hash,omitempty"`
 	CreateSeparate bool   `json:"create_separate,omitempty"`
 	Path           string `json:"path"`
@@ -106,10 +150,11 @@ type GitChange struct {
 }
 
 type GitPreview struct {
-	PublicationVersion int       `json:"publication_version,omitempty"`
-	CreateSeparate     []string  `json:"create_separate,omitempty"`
-	ID                 string    `json:"id"`
-	ExpiresAt          time.Time `json:"expires_at"`
+	ExecutionGeneration int       `json:"-" gorm:"-"`
+	PublicationVersion  int       `json:"publication_version,omitempty"`
+	CreateSeparate      []string  `json:"create_separate,omitempty"`
+	ID                  string    `json:"id"`
+	ExpiresAt           time.Time `json:"expires_at"`
 
 	TenantID         uint64         `json:"-"`
 	UserID           string         `json:"-"`

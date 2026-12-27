@@ -23,7 +23,7 @@ type httpGitCache struct{ service.GitSnapshotCache }
 func (httpGitCache) ReadManifest(ctx context.Context, _ uint64, _ string, load func(context.Context) (*types.DataSourceConfig, error), _ *gitrepo.Rules, _ int64) (gitrepo.ManifestResult, error) {
 	_, err := load(ctx)
 	hash := strings.Repeat("a", 40)
-	return gitrepo.ManifestResult{SHA: hash, Entries: []gitrepo.Entry{{Path: "a.md", BlobID: hash}, {Path: "b.md", BlobID: hash}}}, err
+	return gitrepo.ManifestResult{SHA: hash, Entries: []gitrepo.Entry{{Path: "a.md", BlobID: hash}, {Path: "b.md", BlobID: hash, FileHash: strings.Repeat("b", 32)}}}, err
 }
 
 func (cache httpGitCache) WithManifest(ctx context.Context, tenant uint64, id string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64, use func(context.Context, gitrepo.ManifestResult) error) error {
@@ -49,13 +49,16 @@ func TestGitPreviewHTTP(t *testing.T) {
 	sql, err = os.ReadFile("../../migrations/sqlite/000063_git_publications.up.sql")
 	require.NoError(t, err)
 	require.NoError(t, db.Exec(string(sql)).Error)
-	require.NoError(t, db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP)`).Error)
-	require.NoError(t, db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp)`).Error)
+	sql, err = os.ReadFile("../../migrations/sqlite/000064_git_recovery.up.sql")
+	require.NoError(t, err)
+	require.NoError(t, db.Exec(string(sql)).Error)
+	require.NoError(t, db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP,parse_status text DEFAULT 'completed',pending_subtasks_count integer DEFAULT 0,enable_status text DEFAULT 'enabled')`).Error)
+	require.NoError(t, db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp,index_status text DEFAULT 'ready',is_enabled boolean DEFAULT true)`).Error)
 	members := repository.NewTenantMemberRepository(db)
 	for _, user := range []string{"u", "other"} {
 		require.NoError(t, members.Create(t.Context(), &types.TenantMember{TenantID: 1, UserID: user, Role: types.TenantRoleAdmin}))
 	}
-	repo := repository.NewDataSourceRepository(db)
+	repo := repository.NewDataSourceRepository(db).(*repository.DataSourceRepository)
 	require.NoError(t, repo.Create(t.Context(), &types.DataSource{ID: "s", TenantID: 1, KnowledgeBaseID: "kb", Type: "git_repo", Config: types.JSON(`{"type":"git_repo","settings":{"provider":"gitea","repo_url":"https://example.org/a.git","branch":"main","snapshot_authorized":true}}`)}))
 	kb := &stubKBServiceForDS{getByID: func(context.Context, string) (*types.KnowledgeBase, error) {
 		return &types.KnowledgeBase{ID: "kb", TenantID: 1}, nil
@@ -68,6 +71,7 @@ func TestGitPreviewHTTP(t *testing.T) {
 	r.GET(base+"/:previewID", h.GetGitPreview)
 	r.POST(base+"/:previewID/confirm", h.ConfirmGit)
 	r.GET(base+"/:previewID/task", h.GetGitTask)
+	r.POST(base+"/:previewID/task/retry", h.RetryGit)
 	r.GET("/datasource/:id/git/tasks/latest", h.GetGitTask)
 	r.POST("/datasource/:id/sync", h.ManualSync)
 	caller := types.Caller{TenantID: 1, UserID: "u", Role: types.TenantRoleAdmin}
@@ -119,10 +123,59 @@ func TestGitPreviewHTTP(t *testing.T) {
 	call("GET", "/git/tasks/latest", "", 404)
 	var fresh types.GitPreview
 	require.NoError(t, json.Unmarshal([]byte(call("POST", "/git/previews", `{"include":["**"]}`, 200)), &fresh))
-	require.Contains(t, call("POST", "/git/previews/"+fresh.ID+"/confirm", `{"confirm_publish":true}`, 200), `"status":"failed"`)
-	require.Contains(t, call("GET", "/git/tasks/latest?page=2&page_size=1", "", 200), `"reason":"enqueue_failed"`)
+	require.Contains(t, call("POST", "/git/previews/"+fresh.ID+"/confirm", `{"confirm_publish":true}`, 200), `"status":"queued"`)
+	var latest types.GitTaskView
+	require.NoError(t, json.Unmarshal([]byte(call("GET", "/git/tasks/latest?page=2&page_size=1", "", 200)), &latest))
+	require.Equal(t, "queued", latest.Status)
+	data := call("GET", "/git/tasks/latest?page=2&page_size=1", "", 200)
+	for _, field := range []string{`"generation":0`, `"ordinal":1`, `"retryable":false`, `"retrieval_interrupted":false`} {
+		require.Contains(t, data, field)
+	}
+	for _, body := range []string{`null`, `{}`, `{"generation":1}`, `{"ordinal":0}`, `{"generation":1,"ordinal":-1}`, `{"ordinal":0,"generation":1,"path":"a.md"}`} {
+		call("POST", path+"/task/retry", body, 400)
+	}
+	call("POST", path+"/task/retry", `{"ordinal":0,"generation":1}`, 409)
+	require.Len(t, latest.Results, 1)
+	require.Equal(t, "queued", latest.Results[0].Status)
+	require.Empty(t, latest.Results[0].Reason)
+	require.NoError(t, db.Exec("CREATE TABLE users(id text PRIMARY KEY,is_active boolean,deleted_at timestamp)").Error)
+	require.NoError(t, db.Exec("INSERT INTO users VALUES('u',true,NULL)").Error)
+	_, started, err := repo.StartGitTask(t.Context(), latest.ID, "queued", 0)
+	require.NoError(t, err)
+	require.NoError(t, repo.FinishGitTask(t.Context(), latest.ID, "running", "failed", "submission_failed", started.Generation))
+	confirmNext := func() string {
+		t.Helper()
+		var next types.GitPreview
+		require.NoError(t, json.Unmarshal([]byte(call("POST", "/git/previews", `{"include":["**"]}`, 200)), &next))
+		call("POST", "/git/previews/"+next.ID+"/confirm", `{"confirm_publish":true}`, 200)
+		return next.ID
+	}
 	caller.UserID = "other"
-	call("GET", "/git/tasks/latest", "", 404)
+	other := confirmNext()
+	require.NotContains(t, call("GET", "/git/tasks/latest", "", 200), "previous_failed_preview_id")
+	call("GET", "/git/previews/"+fresh.ID+"/task", "", 404)
+	caller.UserID = "u"
+	for range 2 {
+		next := confirmNext()
+		data := call("GET", "/git/tasks/latest", "", 200)
+		require.Contains(t, data, `"preview_id":"`+next+`"`)
+		require.Contains(t, data, `"previous_failed_preview_id":"`+fresh.ID+`"`)
+		require.NotContains(t, data, other)
+	}
+	require.Contains(t, call("GET", "/git/previews/"+fresh.ID+"/task?page=2&page_size=1", "", 200), `"retryable":true`)
+	retryPath := "/git/previews/" + fresh.ID + "/task/retry"
+	retryBody := `{"ordinal":1,"generation":1}`
+	caller.UserID = "other"
+	call("POST", retryPath, retryBody, 409)
+	caller.UserID = "u"
+	var queued types.GitPreviewTask
+	require.NoError(t, json.Unmarshal([]byte(call("POST", retryPath, retryBody, 200)), &queued))
+	require.Equal(t, latest.ID, queued.ID)
+	require.Equal(t, "queued", queued.Status)
+	require.Equal(t, 2, queued.Generation)
+	call("POST", retryPath, retryBody, 409)
+	caller.UserID = "other"
+	require.Contains(t, call("GET", "/git/tasks/latest", "", 200), other)
 	call("GET", path+"/task", "", 404)
 	call("GET", path, "", 404)
 	call("POST", path+"/confirm", `{}`, 404)

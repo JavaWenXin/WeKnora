@@ -506,7 +506,7 @@ test('Git publication states and decisions have labels in all six locales', asyn
     const labels = messages.datasource.gitRepo
     for (const key of ['queued', 'running', 'processing', 'submitted', 'completed', 'partial', 'taskFailed', 'uncertain',
       'manual_copy', 'manual_name', 'existing_source', 'publication_in_progress', 'createSeparate', 'separateSelected',
-      'knowledge_base_invalid', 'result_not_saved', 'pageCounts', 'source', 'reloadTask', 'documentId', 'taskCompleted']) assert.ok(labels[key], `${locale} ${key}`)
+      'knowledge_base_invalid', 'result_not_saved', 'pageCounts', 'source', 'reloadTask', 'previousFailedTask', 'latestTask', 'retryFile', 'retryUnknown', 'retrievalInterrupted', 'lastSuccess', 'documentId', 'taskCompleted']) assert.ok(labels[key], `${locale} ${key}`)
     assert.match(labels.confirmRemoval, /\{count\}/)
   }
 })
@@ -719,3 +719,179 @@ for (const lost of [false, true]) {
     assert.deepEqual(pages, ['A', 'B', 'B'])
   })
 }
+
+function retryView() {
+  return { ...taskPage('partial', 2), page_size: 50, total: 58, generation: 8, results: [
+    { path: 'ok.md', kind: 'added', status: 'completed', ordinal: 56 },
+    { path: 'failed.md', kind: 'updated', status: 'failed', reason: 'native_failed', ordinal: 57,
+      retryable: true, retrieval_interrupted: true, published_sha: 'old' },
+  ] }
+}
+
+test('after refresh a later confirmation links to older failures and keeps retry pagination', async t => {
+  const retry = t.mock.fn(() => ({ ...taskPage('queued'), preview_id: 'A' }))
+  const reads: unknown[][] = []
+  const ui = mount(t, {
+    getLatestGitTask: () => ({ ...taskPage('completed'), preview_id: 'C', previous_failed_preview_id: 'B' }),
+    getGitTask: (...args: unknown[]) => {
+      reads.push(args)
+      if (args[1] === 'B') return { ...taskPage('partial'), preview_id: 'B', previous_failed_preview_id: 'A' }
+      return { ...(args[2] === 2 ? retryView() : taskPage('failed')), preview_id: 'A' }
+    },
+    retryGitTask: retry,
+  })
+  await flush()
+  assert.match(ui.text(), /previousFailedTask/)
+  await ui.click(1)
+  await flush()
+  await ui.click(1)
+  await flush()
+  await ui.control('t-pagination').onCurrentChange(2)
+  await flush()
+  await ui.click(1)
+  await flush()
+  assert.deepEqual([...retry.mock.calls[0].arguments].slice(0, 4), ['s', 'A', 57, 8])
+  assert.deepEqual(reads, [['s', 'B', 1], ['s', 'A', 1], ['s', 'A', 2], ['s', 'A', 2]])
+  assert.match(ui.text(), /latestTask/)
+  await ui.click(2)
+  await flush()
+  assert.doesNotMatch(ui.text(), /failed.md|latestTask/)
+})
+
+test('retry uses the persisted ordinal once and reloads the selected task page', async t => {
+  const pending = deferred<unknown>()
+  const retry = t.mock.fn(() => pending.promise)
+  const reload = t.mock.fn(() => taskPage('completed', 2))
+  const ui = mount(t, { getLatestGitTask: retryView, retryGitTask: retry, getGitTask: reload })
+  await flush()
+  assert.match(ui.text(), /retrievalInterrupted/)
+  assert.match(ui.text(), /lastSuccess/)
+  const first = ui.click(1)
+  ui.click(1)
+  assert.equal(retry.mock.callCount(), 1)
+  assert.deepEqual(Array.from(retry.mock.calls[0].arguments).slice(0, 4), ['s', 'p', 57, 8])
+  pending.resolve(taskPage('queued'))
+  await first
+  await flush()
+  assert.deepEqual([...reload.mock.calls[0].arguments], ['s', 'p', 2])
+  assert.doesNotMatch(ui.text(), /retryFile|failed.md/)
+})
+
+for (const status of [403, 409, 503]) {
+  test(`retry ${status} clears access or requires a fresh task read`, async t => {
+    const ui = mount(t, { getLatestGitTask: retryView, retryGitTask: async () => { throw { $httpStatus: status } },
+      getGitTask: () => taskPage('completed', 2) })
+    await flush()
+    await ui.click(1)
+    await flush()
+    assert.doesNotMatch(ui.text(), /retryFile/)
+    if (status === 403) {
+      assert.doesNotMatch(ui.text(), /failed.md|task-id|reloadTask/)
+      return
+    }
+    assert.match(ui.text(), /reloadTask/)
+    await ui.click(1)
+    await flush()
+    assert.match(ui.text(), /taskCompleted/)
+  })
+}
+
+test('late retry cannot restore private results after sign-out', async t => {
+  const pending = deferred<unknown>()
+  const reload = t.mock.fn()
+  const ui = mount(t, { getLatestGitTask: retryView, retryGitTask: () => pending.promise, getGitTask: reload })
+  await flush()
+  const first = ui.click(1)
+  ui.changeStorage('weknora_token', null)
+  pending.resolve(taskPage('queued'))
+  await first
+  await flush()
+  assert.equal(reload.mock.callCount(), 0)
+  assert.doesNotMatch(ui.text(), /task-id|failed.md|retryFile/)
+})
+
+test('unverified, manually edited and expired snapshots never offer retry', async t => {
+  const ui = mount(t, { getLatestGitTask: () => ({ ...retryView(), results: [
+    { path: 'a', ordinal: 0, kind: 'added', status: 'uncertain', retryable: true },
+    { path: 'b', ordinal: 1, kind: 'updated', status: 'failed', reason: 'manually_modified' },
+    { path: 'c', ordinal: 2, kind: 'added', status: 'failed', reason: 'preview_required' },
+  ] }) })
+  await flush()
+  assert.doesNotMatch(ui.text(), /retryFile/)
+  assert.match(ui.text(), /preview_required/)
+})
+
+
+test('unknown retry outcome blocks another confirmation until the original page reloads', async t => {
+  const confirmGit = t.mock.fn()
+  let reads = 0
+  const reload = t.mock.fn(async (_id: string, _preview: string, page: number) => {
+    assert.equal(page, 2)
+    if (++reads === 2) throw { $httpStatus: 503 }
+    return retryView()
+  })
+  const ui = mount(t, { getLatestGitTask: () => ({ ...taskPage('partial'), total: 58, page_size: 50 }),
+    getGitTask: reload, retryGitTask: () => taskPage('queued'), previewGit: () => preview('new'), confirmGit })
+  await flush()
+  await ui.control('t-pagination').onCurrentChange(2)
+  ui.edit('**')
+  await ui.click()
+  await flush()
+  await ui.click(2)
+  await flush()
+  assert.match(ui.text(), /reloadTask/)
+  assert.equal(ui.control('t-button', 1).disabled, true)
+  await ui.click(1)
+  assert.equal(confirmGit.mock.callCount(), 0)
+  await ui.click(2)
+  await flush()
+  assert.equal(ui.control('t-button', 1).disabled, false)
+  assert.match(ui.text(), /retryFile/)
+})
+
+test('retry session guard rejects the previous user before a 401 replay', async t => {
+  const pending = deferred<unknown>()
+  let current!: () => boolean
+  const ui = mount(t, { getLatestGitTask: retryView, retryGitTask: (...args: unknown[]) => {
+    current = args[4] as () => boolean
+    return pending.promise
+  } })
+  await flush()
+  const first = ui.click(1)
+  assert.equal(current(), true)
+  ui.changeStorage('weknora_user', JSON.stringify({ id: 'other' }), false)
+  assert.equal(current(), false)
+  pending.resolve(taskPage('queued'))
+  await first
+  await flush()
+  assert.doesNotMatch(ui.text(), /task-id|failed.md/)
+})
+
+
+test('a repaired preview conflict counts as published and a failed repair remains retryable', async t => {
+  const ui = mount(t, { getLatestGitTask: () => ({ ...retryView(), results: [
+    { path: 'fixed.md', kind: 'conflict', status: 'completed', ordinal: 1 },
+    { path: 'missing.md', kind: 'conflict', status: 'failed', reason: 'target_missing', ordinal: 2, retryable: true },
+  ] }) })
+  await flush()
+  assert.match(ui.text(), /completed 1/)
+  assert.match(ui.text(), /taskFailed 1/)
+  assert.match(ui.text(), /retryFile/)
+})
+
+
+test('an unknown POST result can only be verified on the original page', async t => {
+  const reload = t.mock.fn(() => taskPage('completed', 2))
+  const ui = mount(t, { getLatestGitTask: retryView, retryGitTask: async () => { throw { $httpStatus: 503 } }, getGitTask: reload })
+  await flush()
+  await ui.click(1)
+  await flush()
+  const pager = ui.control('t-pagination')
+  await pager.onCurrentChange(1)
+  assert.equal(reload.mock.callCount(), 0)
+  assert.equal(pager.disabled, true)
+  await ui.click(1)
+  await flush()
+  assert.deepEqual([...reload.mock.calls[0].arguments], ['s', 'p', 2])
+  assert.match(ui.text(), /taskCompleted/)
+})

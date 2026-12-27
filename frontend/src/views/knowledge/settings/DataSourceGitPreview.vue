@@ -3,13 +3,13 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useGitSession } from './useGitSession'
 import {
-  confirmGit, getGitPreview, getGitTask, getLatestGitTask, previewGit,
+  confirmGit, getGitPreview, getGitTask, getLatestGitTask, previewGit, retryGitTask,
   type GitPreview, type GitPreviewTask, type GitTaskResult, type GitTaskView,
 } from '@/api/datasource'
 
 const props = defineProps<{ sourceId: string }>()
 const { t } = useI18n()
-const { available, checkSession } = useGitSession()
+const { available, checkSession, sessionGuard } = useGitSession()
 const include = ref('')
 const exclude = ref('')
 const preview = ref<GitPreview>()
@@ -18,8 +18,11 @@ const taskLabels = {
   pending: 'pendingTask', queued: 'queued', running: 'running', processing: 'processing',
   completed: 'taskCompleted', partial: 'partial', failed: 'taskFailed',
 }
+const historyPreviewId = ref<string>()
 const details = ref<GitTaskView>()
 const loadingTask = ref(false)
+const verifyingPage = ref<number>()
+const retryOrdinal = ref<number>()
 const retryPage = ref<number>()
 let poll: ReturnType<typeof setTimeout> | undefined
 const removal = ref(false)
@@ -35,7 +38,7 @@ const blocked = computed(() => {
   if (preview.value?.zero_matches) return 'zeroMatches'
   return preview.value?.confirmable ? '' : 'invalidPreview'
 })
-const canConfirm = computed(() => !blocked.value && !busy.value && !!preview.value &&
+const canConfirm = computed(() => !blocked.value && verifyingPage.value === undefined && retryOrdinal.value === undefined && !busy.value && !!preview.value &&
   (!preview.value.counts.pending_disable || removal.value))
 let generation = 0
 let taskGeneration = 0
@@ -53,6 +56,9 @@ watch(preview, (snapshot, _, onCleanup) => {
 
 function resetTask() {
   taskGeneration++
+  historyPreviewId.value = undefined
+  verifyingPage.value = undefined
+  retryOrdinal.value = undefined
   task.value = undefined
   taskError.value = ''
   clearTimeout(poll)
@@ -97,17 +103,29 @@ function accessLost(status?: number, code?: string) {
   return status === 401 || status === 403 || status === 404 || code === 'git_preview_not_found'
 }
 
+const navigationDisabled = computed(() => loadingTask.value || confirming.value || !!pendingConfirmation.value ||
+  retryOrdinal.value !== undefined || verifyingPage.value !== undefined)
+
+function switchTask(previewId?: string) {
+  if (navigationDisabled.value || !checkSession()) return
+  resetTask()
+  historyPreviewId.value = previewId
+  return loadTask(1)
+}
+
 async function loadTask(page: number) {
-  if (loadingTask.value || !checkSession()) return
+  if (verifyingPage.value !== undefined && verifyingPage.value !== page) return
+  if (loadingTask.value || retryOrdinal.value !== undefined || !checkSession()) return
   clearTimeout(poll)
   const current = taskGeneration
-  const previewId = task.value?.preview_id
+  const previewId = task.value?.preview_id ?? historyPreviewId.value
   loadingTask.value = true
   retryPage.value = undefined
   taskError.value = ''
   try {
     const view = previewId ? await getGitTask(props.sourceId, previewId, page) : await getLatestGitTask(props.sourceId, page)
     if (current !== taskGeneration || !checkSession()) return
+    verifyingPage.value = undefined
     task.value = view
     details.value = view
     if (['queued', 'running', 'processing'].includes(view.status)) {
@@ -129,8 +147,46 @@ async function loadTask(page: number) {
   }
 }
 
+function canRetry(row: GitTaskResult) {
+  const view = details.value
+  return view && ['partial', 'failed'].includes(view.status) && Number.isSafeInteger(view.generation) && view.generation > 0 &&
+    Number.isSafeInteger(row.ordinal) && row.ordinal >= 0 && row.status === 'failed' && row.retryable === true &&
+    !retryPage.value && !pendingConfirmation.value && !['manually_modified', 'preview_required'].includes(row.reason ?? '')
+}
+
+async function retryFile(row: GitTaskResult) {
+  const view = details.value
+  if (!view || !canRetry(row) || retryOrdinal.value !== undefined || loadingTask.value || confirming.value || !checkSession()) return
+  const current = taskGeneration
+  const sameSession = sessionGuard()
+  const currentRequest = () => current === taskGeneration && sameSession()
+  verifyingPage.value = view.page
+  retryOrdinal.value = row.ordinal
+  taskError.value = ''
+  try {
+    const result = await retryGitTask(props.sourceId, view.preview_id, row.ordinal, view.generation, currentRequest)
+    if (!currentRequest()) return
+    task.value = result
+    details.value = undefined
+    retryOrdinal.value = undefined
+    await loadTask(view.page)
+  } catch (cause) {
+    if (!currentRequest()) return
+    const { $httpStatus, error: code } = (cause ?? {}) as { $httpStatus?: number; error?: string }
+    if (accessLost($httpStatus, code)) {
+      clearSource()
+      taskError.value = 'unavailable'
+      return
+    }
+    retryPage.value = view.page
+    taskError.value = $httpStatus === 409 ? 'retryStale' : 'retryUnknown'
+  } finally {
+    if (current === taskGeneration) retryOrdinal.value = undefined
+  }
+}
+
 function resultStatus(row: GitTaskResult) {
-  if (row.kind === 'conflict' || (row.status === 'skipped' && ['added', 'updated'].includes(row.kind))) return 'conflict'
+  if (row.status === 'skipped' && ['conflict', 'added', 'updated'].includes(row.kind)) return 'conflict'
   if (row.status === 'failed') return 'taskFailed'
   return row.status
 }
@@ -313,15 +369,26 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: () => 
             <span v-if="row.reason">{{ t(`datasource.gitRepo.${row.reason}`) }}</span>
             <div v-if="row.knowledge_id || row.published_sha || row.link" class="source">
               <code v-if="row.knowledge_id">{{ t('datasource.gitRepo.documentId') }} {{ row.knowledge_id }}</code>
-              <code v-if="row.published_sha">SHA {{ row.published_sha }}</code>
+              <code v-if="row.published_sha">{{ t('datasource.gitRepo.lastSuccess') }} SHA {{ row.published_sha }}</code>
               <a v-if="row.link" :href="row.link" target="_blank" rel="noopener noreferrer">{{ t('datasource.gitRepo.source') }}</a>
+            </div>
+            <div v-if="row.retrieval_interrupted || canRetry(row)" class="recovery">
+              <span v-if="row.retrieval_interrupted" role="alert">{{ t('datasource.gitRepo.retrievalInterrupted') }}</span>
+              <t-button v-if="canRetry(row)" size="small" variant="outline" :loading="retryOrdinal === row.ordinal"
+                :disabled="retryOrdinal !== undefined || loadingTask || confirming" @click="retryFile(row)">
+                {{ t('datasource.gitRepo.retryFile') }}
+              </t-button>
             </div>
           </div>
         </div>
         <t-pagination v-if="details.total > details.page_size" :current="details.page" :page-size="details.page_size"
-          :total="details.total" :show-page-size="false" :disabled="loadingTask" theme="simple" @current-change="loadTask" />
+          :total="details.total" :show-page-size="false" :disabled="loadingTask || verifyingPage !== undefined" theme="simple" @current-change="loadTask" />
       </template>
     </template>
+    <t-button v-if="details?.previous_failed_preview_id" size="small" variant="outline" :disabled="navigationDisabled"
+      @click="switchTask(details.previous_failed_preview_id)">{{ t('datasource.gitRepo.previousFailedTask') }}</t-button>
+    <t-button v-if="historyPreviewId" size="small" variant="outline" :disabled="navigationDisabled"
+      @click="switchTask()">{{ t('datasource.gitRepo.latestTask') }}</t-button>
     <div v-if="taskError" role="alert">{{ t(`datasource.gitRepo.${taskError}`) }}</div>
     <t-button v-if="retryPage" variant="outline" @click="loadTask(retryPage)">{{ t('datasource.gitRepo.reloadTask') }}</t-button>
   </section>
@@ -353,6 +420,8 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: () => 
 }
 .change > * { min-width: 0; }
 .separate { display: flex; height: auto; max-width: 100%; white-space: normal; }
+.recovery { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.recovery span { color: var(--td-warning-color); }
 .source { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; }
 .source a { color: var(--td-brand-color); }
 .change code { white-space: pre-wrap; }

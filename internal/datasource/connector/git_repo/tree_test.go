@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/stretchr/testify/require"
 )
@@ -201,4 +202,69 @@ func TestManifestExcludedDirectory(t *testing.T) {
 			require.Equal(t, []string{"a.md"}, missing.Exclude)
 		}
 	}
+}
+
+func TestManifestPublishedBlobReuse(t *testing.T) {
+	sha, pack := encodeSample("100644", "a.md", "hello", false, "")
+	snap := snapshot{head: plumbing.NewHash(sha), SnapshotCache: &SnapshotCache{opts: CacheOptions{MaxEntries: 8, MaxExpanded: 4096}}}
+	m, err := snap.unpack(t.Context(), pack)
+	require.NoError(t, err)
+	rules, err := CompileRules([]string{"**"}, nil)
+	require.NoError(t, err)
+	blob := plumbing.ComputeHash(plumbing.BlobObject, []byte("hello"))
+	id, err := DocumentIdentity("gitea", "https://example.org/team/repo", "main", "a.md", sha)
+	require.NoError(t, err)
+	b := types.GitBinding{
+		FingerprintVerified: true, Owned: true, Version: 1, DataSourceID: "source", KnowledgeID: "doc", Path: "a.md", BlobID: blob.String(),
+		ProcessingVersion: types.GitProcessingVersion, FileHash: "5d41402abc4b2a76b9719d911017c592",
+		PublishedSHA: sha, SourceURL: id.SourceURL, ExternalID: id.ExternalID, TargetVersion: "2026-01-01T00:00:00Z",
+	}
+	// 在 pack 校验后替换内存中的正文，检测是否重新扫描内容或计算散列。
+	m.objects[blob].data[0] = 0
+	scan := func(t *testing.T, binding types.GitBinding, limit int64) Entry {
+		t.Helper()
+		rules.SetPublishedBindings("source", []types.GitBinding{binding})
+		got, err := m.Manifest(t.Context(), snap.head, rules, limit)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		return got[0]
+	}
+	require.Equal(t, Entry{Path: "a.md", BlobID: b.BlobID, FileHash: b.FileHash, Size: 5}, scan(t, b, 5))
+	require.Equal(t, "too_large", scan(t, b, 4).Reason)
+	for name, mutate := range map[string]func(*types.GitBinding){
+		"unverified":  func(b *types.GitBinding) { b.FingerprintVerified = false },
+		"renamed":     func(v *types.GitBinding) { v.Path = "other.md" },
+		"changed":     func(v *types.GitBinding) { v.BlobID = sha },
+		"processing":  func(v *types.GitBinding) { v.ProcessingVersion = "old" },
+		"source":      func(v *types.GitBinding) { v.DataSourceID = "other" },
+		"pending":     func(v *types.GitBinding) { v.IntentID = "pending" },
+		"manual":      func(v *types.GitBinding) { v.ManuallyModified = true },
+		"missing":     func(v *types.GitBinding) { v.KnowledgeID = "" },
+		"target":      func(v *types.GitBinding) { v.TargetVersion = "" },
+		"unpublished": func(v *types.GitBinding) { v.PublishedSHA = "" },
+		"hash":        func(v *types.GitBinding) { v.FileHash = strings.Repeat("z", 32) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := b
+			mutate(&changed)
+			require.Equal(t, "binary", scan(t, changed, 5).Reason)
+		})
+	}
+	for _, tc := range []struct{ mode, name, reason string }{{"120000", "a.md", "symlink"}, {"100644", "a.txt", "unsupported_extension"}} {
+		tree := objectMap{objects: make(map[plumbing.Hash]gitObject), maxEntries: 8, maxExpanded: 4096}
+		tree.objects[blob] = m.objects[blob]
+		root := tree.addTestObject(plumbing.TreeObject, tc.mode+" "+tc.name+"\x00"+string(blob[:]))
+		head := tree.addTestObject(plumbing.CommitObject, "tree "+root.String()+"\n")
+		binding := b
+		binding.Path = tc.name
+		rules.SetPublishedBindings("source", []types.GitBinding{binding})
+		got, err := tree.Manifest(t.Context(), head, rules, 5)
+		require.NoError(t, err)
+		require.Equal(t, tc.reason, got[0].Reason)
+		require.Empty(t, got[0].FileHash)
+	}
+	rules.SetPublishedBindings("source", []types.GitBinding{b})
+	delete(m.objects, blob)
+	_, err = m.Manifest(t.Context(), snap.head, rules, 5)
+	require.ErrorIs(t, err, errPack)
 }

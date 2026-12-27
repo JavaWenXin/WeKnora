@@ -154,10 +154,9 @@ func (m objectMap) ManifestWithUnmatched(ctx context.Context, head plumbing.Hash
 			data := m.objects[id].data
 			e.BlobID = id.String()
 			e.Size = int64(len(data))
-			e.Reason = skipReason(name, mode, data, limit)
+			e.Reason = fileSkipReason(name, mode, e.Size, limit)
 			if e.Reason == "" {
-				sum := md5.Sum(data)
-				e.FileHash = hex.EncodeToString(sum[:])
+				e.FileHash, e.Reason = rules.checkContent(name, e.BlobID, data)
 			}
 		}
 		entries = append(entries, e)
@@ -173,14 +172,31 @@ func (m objectMap) ManifestWithUnmatched(ctx context.Context, head plumbing.Hash
 	return entries, UnmatchedRules{Include: unmatched(rules.include, inHits), Exclude: unmatched(rules.exclude, outHits)}, nil
 }
 
-func skipReason(name, mode string, data []byte, limit int64) string {
+func (r *Rules) checkContent(name, blob string, data []byte) (string, string) {
+	if previous, ok := r.published[name]; ok && previous.id == blob {
+		return previous.hash, ""
+	}
+	if reason := contentSkipReason(data); reason != "" {
+		return "", reason
+	}
+	sum := md5.Sum(data)
+	return hex.EncodeToString(sum[:]), ""
+}
+
+func fileSkipReason(name, mode string, size, limit int64) string {
 	switch {
 	case mode == "120000":
 		return "symlink"
 	case path.Ext(name) != ".md" && path.Ext(name) != ".markdown":
 		return "unsupported_extension"
-	case int64(len(data)) > limit:
+	case size > limit:
 		return "too_large"
+	}
+	return ""
+}
+
+func contentSkipReason(data []byte) string {
+	switch {
 	case bytes.IndexByte(data, 0) >= 0:
 		return "binary"
 	case !utf8.Valid(data):
@@ -247,7 +263,7 @@ func (m objectMap) readSelected(ctx context.Context, head plumbing.Hash, selecte
 			return datasource.ErrGitPreviewRequired
 		}
 		data := m.objects[id].data
-		if skipReason(name, mode, data, limit) != "" {
+		if fileSkipReason(name, mode, int64(len(data)), limit) != "" || contentSkipReason(data) != "" {
 			return datasource.ErrGitPreviewRequired
 		}
 		// 同一 blob 可对应多个路径，只有重复引用需要复制正文。

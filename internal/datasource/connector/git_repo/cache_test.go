@@ -97,6 +97,7 @@ func encodeSample(mode, name, body string, delta bool, variant string) (string, 
 }
 
 type sampleRemote struct {
+	offline     atomic.Bool
 	postStatus  int
 	rejection   string
 	head, want  string
@@ -112,6 +113,9 @@ func fixture(t *testing.T) (*SnapshotCache, *types.DataSourceConfig, *sampleRemo
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" {
 			remote.gets.Add(1)
+			if remote.offline.Load() {
+				panic(http.ErrAbortHandler)
+			}
 			fmt.Fprint(w, "001e# service=git-upload-pack\n0000")
 			for _, suffix := range []string{"main\x00shallow", "docs/main"} {
 				line := remote.head + " refs/heads/" + suffix + "\n"
@@ -778,6 +782,12 @@ func TestReadConfirmedUploadFailure(t *testing.T) {
 				require.ErrorIs(t, err, tc.want)
 			} else {
 				require.EqualError(t, err, "git transport failed")
+				if tc.name == "other" {
+					require.NotErrorIs(t, err, ErrTransport)
+				}
+				if tc.name == "temporary" {
+					require.ErrorIs(t, err, ErrTransport)
+				}
 			}
 		})
 	}
@@ -810,4 +820,40 @@ func TestCacheUnlinkCleanupFailure(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.False(t, committed)
+}
+
+func TestCacheManifestRecovery(t *testing.T) {
+	c, cfg, r := fixture(t)
+	r.head, r.pack = samplePack("100644", "a.md", "hello")
+	c.opts.MaxBytes = int64(len(r.pack))
+	rules, err := CompileRules([]string{"**"}, nil)
+	require.NoError(t, err)
+	read := func() (ManifestResult, error) {
+		return c.ReadManifest(t.Context(), 1, "ds", fixedConfig(cfg), rules, 16)
+	}
+	before, err := read()
+	require.NoError(t, err)
+	require.Len(t, before.Entries, 1)
+	r.offline.Store(true)
+	m, err := read()
+	require.Error(t, err)
+	require.Empty(t, m)
+	r.offline.Store(false)
+	files, err := os.ReadDir(c.opts.Root)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	bad := bytes.Clone(r.pack)
+	bad[len(bad)-1] ^= 1
+	require.NoError(t, os.WriteFile(filepath.Join(c.opts.Root, files[0].Name()), bad, 0600))
+	r.postStatus = http.StatusServiceUnavailable
+	m, err = read()
+	require.Error(t, err)
+	require.Empty(t, m)
+	r.postStatus = 0
+	m, err = read()
+	require.NoError(t, err)
+	require.Equal(t, before, m)
+	_, err = read()
+	require.NoError(t, err)
+	require.EqualValues(t, 3, r.posts.Load())
 }

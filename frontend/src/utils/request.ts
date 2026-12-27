@@ -1,5 +1,5 @@
 // src/utils/request.js
-import axios from "axios";
+import axios, { type InternalAxiosRequestConfig } from "axios";
 import { generateRandomString, MAX_FILE_SIZE_MB, MAX_SKILL_BUNDLE_SIZE_MB } from "./index";
 import i18n from '@/i18n'
 import { getApiBaseUrl } from './api-base';
@@ -69,8 +69,15 @@ export function getCurrentLanguage(): string {
 }
 
 
+function sessionExpired(config: InternalAxiosRequestConfig & { isSessionCurrent?: () => boolean }) {
+  return config.isSessionCurrent && !config.isSessionCurrent();
+}
+
 instance.interceptors.request.use(
   (config) => {
+    if (sessionExpired(config)) {
+      return Promise.reject(withHttpStatus({ status: 401 }, 401));
+    }
     const existingAuth = config.headers?.Authorization ?? config.headers?.authorization;
     const isEmbedAuth = typeof existingAuth === 'string' && existingAuth.startsWith('Embed ');
     const isEmbedPath = typeof config.url === 'string' && config.url.includes('/api/v1/embed/');
@@ -177,6 +184,7 @@ instance.interceptors.response.use(
 
     // 如果是401错误且不是刷新token的请求，尝试刷新token
     if (error.response.status === 401 && !originalRequest._retry && !originalRequest.url?.includes('/auth/refresh')) {
+      if (sessionExpired(originalRequest)) return Promise.reject(withHttpStatus({ status: 401 }, 401));
       originalRequest._retry = true;
       try {
         const token = await refreshAccessTokenShared({
@@ -185,6 +193,7 @@ instance.interceptors.response.use(
             tokenRefreshFailed: t('error.tokenRefreshFailed'),
           },
         });
+        if (sessionExpired(originalRequest)) return Promise.reject(withHttpStatus({ status: 401 }, 401));
         originalRequest.headers['Authorization'] = 'Bearer ' + token;
         return instance(originalRequest);
       } catch (refreshError) {

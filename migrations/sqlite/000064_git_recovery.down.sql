@@ -1,0 +1,10 @@
+CREATE UNIQUE INDEX git_publish_results_downgrade_check ON git_publish_results (knowledge_id) WHERE intent_id <> '' AND knowledge_id <> '';
+DROP INDEX git_publish_results_active;
+DROP INDEX git_publish_results_document;
+CREATE UNIQUE INDEX git_publish_results_document ON git_publish_results (knowledge_id) WHERE intent_id <> '' AND knowledge_id <> '';
+DROP INDEX git_publish_results_downgrade_check;
+ALTER TABLE git_publish_results DROP COLUMN failed_version;
+DROP INDEX git_publications_task_intent;
+DROP INDEX git_tasks_recoverable;
+DROP TABLE git_publish_attempts;
+DROP TABLE git_recovery;

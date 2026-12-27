@@ -8,7 +8,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
-type Connector struct{}
+type Connector struct{ batch *confirmedBatch }
 
 func NewConnector() *Connector { return &Connector{} }
 

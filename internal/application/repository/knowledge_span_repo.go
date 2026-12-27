@@ -175,6 +175,36 @@ func (r *knowledgeSpanRepository) CreateRoot(
 	expected *types.Knowledge,
 ) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		w, publishing := ctx.Value(gitWriteKey{}).(gitWrite)
+		if publishing {
+			ds, err := lockGitPublication(tx, w.TenantID, w.KnowledgeBaseID, w.DataSourceID)
+			if err != nil {
+				return err
+			}
+			auth, err := authorizeGitPublication(ctx, tx, ds, w.TaskID)
+			if err != nil {
+				return err
+			}
+			if expected == nil || auth.task.Generation != w.Generation {
+				return types.ErrGitClaimInvalid
+			}
+			c, ordinal, err := auth.change(tx, expected.GetMetadata()["path"])
+			if err != nil {
+				return err
+			}
+			if ordinal != w.ordinal || (c.RecoveryTaskID != "") != (w.ReplacementID != "") {
+				return types.ErrGitClaimInvalid
+			}
+			if c.RecoveryTaskID != "" {
+				_, old, err := gitRecoveryOrigin(tx, ds, auth.UserID, c.RecoveryTaskID, c.Path)
+				if err != nil {
+					return err
+				}
+				if old.KnowledgeID != w.ReplacementID || old.ExternalID != w.ExternalID || old.PreviousID != w.KnowledgeID || old.BindingVersion != c.BindingVersion || old.BlobID == c.BlobID {
+					return types.ErrGitClaimInvalid
+				}
+			}
+		}
 		if err := lockParseAttempt(tx, root.KnowledgeID); err != nil {
 			return err
 		}
@@ -191,6 +221,14 @@ func (r *knowledgeSpanRepository) CreateRoot(
 				root.KnowledgeID, expected.TenantID, expected.KnowledgeBaseID).
 				Take(&current).Error; err != nil {
 				return err
+			}
+			if publishing {
+				if err := checkGitDocumentEdits(tx, &current); err != nil {
+					return err
+				}
+				if err := lockGitChunks(tx, w.TenantID, w.KnowledgeBaseID, current.ID, false); err != nil {
+					return err
+				}
 			}
 			matches, err := sameParseSource(expected, &current)
 			if err != nil {
@@ -210,6 +248,14 @@ func (r *knowledgeSpanRepository) CreateRoot(
 			return err
 		}
 		root.Attempt = n
+		if publishing {
+			if n != 1 {
+				return types.ErrGitClaimInvalid
+			}
+			if err := gitCAS(tx.Model(&types.GitPublishResult{}).Where("task_id=? AND ordinal=? AND intent_id=? AND external_id=? AND knowledge_id=? AND previous_id=? AND status='submitted' AND attempt=0", w.TaskID, w.ordinal, w.IntentID, w.ExternalID, root.KnowledgeID, w.KnowledgeID).Update("attempt", n)); err != nil {
+				return err
+			}
+		}
 		return spans.Upsert(ctx, root)
 	})
 }
