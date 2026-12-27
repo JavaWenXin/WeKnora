@@ -1,6 +1,12 @@
 package container
 
 import (
+	"github.com/Tencent/WeKnora/internal/application/service"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/dig"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/datasource"
@@ -63,5 +69,34 @@ func TestConnectorRegistryIncludesNextcloud(t *testing.T) {
 	}
 	if _, ok := connector.(datasource.FullStreamingConnector); !ok {
 		t.Fatal("Nextcloud must support resumable full sync with deletion reconciliation")
+	}
+}
+
+func TestGitRepoRegistry(t *testing.T) {
+	registry, err := initConnectorRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"git_repo", "gitlab"} {
+		c, err := registry.Get(kind)
+		if err != nil || c.Type() != kind {
+			t.Fatalf("missing connector %q: %v", kind, err)
+		}
+	}
+}
+
+func TestGitRepoCacheProvider(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.Chmod(root, 0700))
+	for _, dir := range []string{"", root} {
+		t.Setenv("GIT_SNAPSHOT_CACHE_ROOT", dir)
+		c := dig.New()
+		require.NoError(t, c.Provide(NewResourceCleaner, dig.As(new(interfaces.ResourceCleaner))))
+		require.NoError(t, c.Provide(initGitSnapshotCache))
+		require.NoError(t, c.Invoke(func(cache service.GitSnapshotCache, cleaner interfaces.ResourceCleaner) {
+			require.Equal(t, dir == "", cache == nil)
+			require.Empty(t, cleaner.Cleanup(t.Context()))
+		}))
 	}
 }

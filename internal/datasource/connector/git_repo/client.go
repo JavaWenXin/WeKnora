@@ -1,0 +1,152 @@
+package git_repo
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/Tencent/WeKnora/internal/utils"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
+	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
+	"github.com/go-git/go-git/v5/plumbing/transport"
+	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
+)
+
+type gitClient struct {
+	base *http.Transport
+	git  transport.Transport
+}
+
+const maxRefBytes = 8 << 20
+
+type gitTransport struct{ base http.RoundTripper }
+type transferKey struct{}
+type transferBudget struct{ remaining int64 }
+
+func (g gitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	res, err := g.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	budget, _ := req.Context().Value(transferKey{}).(*transferBudget)
+	switch {
+	case res.StatusCode < 200 || res.StatusCode >= 300:
+		// go-git buffers error bodies and includes their contents in errors.
+		res.Body.Close()
+		res.Body = http.NoBody
+		res.ContentLength = 0
+	case req.Method == http.MethodPost && budget != nil:
+		res.Body = http.MaxBytesReader(nil, res.Body, budget.remaining)
+	case req.Method == http.MethodGet && budget != nil:
+		defer res.Body.Close()
+		refs, err := io.ReadAll(http.MaxBytesReader(nil, res.Body, min(maxRefBytes, budget.remaining)))
+		if err != nil {
+			return nil, err
+		}
+		budget.remaining -= int64(len(refs))
+		res.Body = io.NopCloser(bytes.NewReader(refs))
+	case req.Method == http.MethodGet:
+		res.Body = http.MaxBytesReader(nil, res.Body, maxRefBytes)
+	}
+	return res, nil
+}
+
+func newGitClient(timeout time.Duration) *gitClient {
+	cfg := utils.DefaultSSRFSafeHTTPClientConfig()
+	cfg.Timeout = timeout
+	cfg.DisableCompression = true
+	base := utils.NewSSRFSafeTransport(cfg)
+	c := utils.NewSSRFSafeHTTPClientWithTransport(cfg, gitTransport{base: base})
+	git := githttp.NewClientWithOptions(c, &githttp.ClientOptions{RedirectPolicy: githttp.NoFollowRedirects})
+	return &gitClient{base: base, git: git}
+}
+
+func (c *gitClient) close() { c.base.CloseIdleConnections() }
+
+func resolveHead(ctx context.Context, t target, token string) (string, error) {
+	c := newGitClient(30 * time.Second)
+	defer c.close()
+	return c.resolveHead(ctx, t, token)
+}
+
+func (c *gitClient) resolveHead(ctx context.Context, t target, token string) (string, error) {
+	session, err := c.newUploadPackSession(t, token)
+	if err != nil {
+		return "", err
+	}
+	defer session.Close()
+	refs, err := session.AdvertisedReferencesContext(ctx)
+	if err != nil {
+		return "", gitError(err)
+	}
+	hash := refs.References[plumbing.NewBranchReferenceName(t.branch).String()]
+	if hash.IsZero() {
+		return "", errors.New("git branch not found")
+	}
+	return hash.String(), nil
+}
+
+func (c *gitClient) newUploadPackSession(t target, token string) (transport.UploadPackSession, error) {
+	if err := validateRepoURL(t.repoURL, token); err != nil {
+		return nil, err
+	}
+	ep, err := transport.NewEndpoint(t.repoURL)
+	if err != nil || ep.Protocol != "https" {
+		return nil, errors.New("invalid git endpoint")
+	}
+	var auth transport.AuthMethod
+	if token != "" {
+		auth = &githttp.BasicAuth{Username: "oauth2", Password: token}
+	}
+	session, err := c.git.NewUploadPackSession(ep, auth)
+	if err != nil {
+		return nil, gitError(err)
+	}
+	return session, nil
+}
+
+// Remote errors may include arbitrary response bodies or redirect URLs.
+func gitError(err error) error {
+	for _, kind := range []error{context.Canceled, context.DeadlineExceeded, transport.ErrAuthenticationRequired, transport.ErrAuthorizationFailed, transport.ErrRepositoryNotFound} {
+		if errors.Is(err, kind) {
+			return kind
+		}
+	}
+	var cert *tls.CertificateVerificationError
+	if errors.As(err, &cert) {
+		return errors.New("git TLS certificate verification failed")
+	}
+	return errors.New("git transport failed")
+}
+
+func snapshotError(ctx context.Context, err error) error {
+	// go-git can lose the cancellation cause when decoding an upload-pack response.
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return gitError(err)
+}
+
+func fetchShallow(ctx context.Context, session transport.UploadPackSession, head plumbing.Hash) ([]byte, error) {
+	req := packp.NewUploadPackRequest()
+	req.Depth = packp.DepthCommits(1)
+	req.Wants = []plumbing.Hash{head}
+	if err := req.Capabilities.Set(capability.Shallow); err != nil {
+		return nil, err
+	}
+	res, err := session.UploadPack(ctx, req)
+	if err != nil {
+		return nil, snapshotError(ctx, err)
+	}
+	defer res.Close()
+	data, err := io.ReadAll(res)
+	if err != nil {
+		return nil, snapshotError(ctx, err)
+	}
+	return data, nil
+}

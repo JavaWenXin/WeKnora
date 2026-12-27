@@ -93,7 +93,7 @@ async function confirmRemoveCredentials() {
     replaceCredentialsMode.value = false
     pendingRemoveCredentials.value = false
     form.value.config.credentials = {}
-    if (form.value.type === 'wecom_drive') emit('refresh')
+    if (form.value.type === 'wecom_drive' || isGitRepo.value) emit('refresh')
     MessagePlugin.success(t('credential.removedToast'))
   } catch (e: any) {
     MessagePlugin.error(e?.message || t('credential.removeFailed'))
@@ -110,7 +110,7 @@ function cancelReplaceCredentials() {
   pendingRemoveCredentials.value = false
   form.value.config.credentials = {}
   rssAuthHeaders.value = []
-  testResult.value = credentialsConfigured.value ? 'success' : ''
+  testResult.value = credentialsConfigured.value && props.dataSource?.type !== 'git_repo' ? 'success' : ''
   testErrorMsg.value = ''
 }
 
@@ -924,6 +924,12 @@ const connectorDefs = computed<ConnectorDef[]>(() => [
     ],
   },
   {
+    type: 'git_repo', available: true, docUrl: '', permissionDocUrl: '', permissionPageUrl: '', requiredPermissions: [],
+    fields: [
+      { key: 'access_token', labelKey: 'datasource.gitRepo.token', placeholder: '', secret: true, optional: true },
+    ],
+  },
+  {
     type: 'gitlab', available: true, docUrl: '', permissionDocUrl: '', permissionPageUrl: '', requiredPermissions: [],
     fields: [
       { key: 'base_url', labelKey: 'datasource.gitlab.baseUrl', placeholder: 'https://gitlab.example.com' },
@@ -984,7 +990,7 @@ const displayedCredentialFields = computed(() => {
 // --- Drawer lifecycle ---
 
 // The draft the picker lists through is per-session state: one open drawer, one
-// draft. `drawerSession` counts opens and closes; a create that was sent in an
+// draft. `drawerSession` changes on open, close and connector selection; a create that was sent in an
 // earlier session is recognized by the mismatch and cleans its own row up (see
 // ensureTempDataSource), instead of writing its id into a drawer that may by
 // then be closed — or reopened with a different form.
@@ -1002,6 +1008,7 @@ function invalidateDrawerSession() {
 }
 
 function closeDrawerSession() {
+  if (isGitRepo.value) form.value.config.credentials = {}
   invalidateDrawerSession()
   if (!isEdit.value && !savingWecom.value) discardDraft(tempDsId)
   discardDraft(wecomPreviewId)
@@ -1044,7 +1051,7 @@ watch(visible, (v) => {
     replaceCredentialsMode.value = false
     credentialsConfigured.value = false
     refreshCredentialsStatus()
-    testResult.value = credentialsConfigured.value ? 'success' : ''
+    testResult.value = credentialsConfigured.value && props.dataSource?.type !== 'git_repo' ? 'success' : ''
     const editConfig = props.dataSource.config || {}
     form.value = {
       name: props.dataSource.name,
@@ -1139,7 +1146,8 @@ watch(
 )
 
 function selectType(def: ConnectorDef) {
-  if (!def.available) return
+  if (!def.available || isEdit.value || submitting.value) return
+  invalidateDrawerSession()
   if (def.type === 'wecom_drive' || form.value.type === 'wecom_drive') {
     resetWecomPicker()
     driveFolderToken.value = ''
@@ -1149,7 +1157,16 @@ function selectType(def: ConnectorDef) {
     form.value.config.resource_ids = []
     form.value.sync_deletions = def.type !== 'wecom_drive'
   }
+  const switchingGit = isGitRepo.value || def.type === 'git_repo'
   form.value.type = def.type
+  if (switchingGit) {
+    if (def.type === 'git_repo' && tempDsId.value) void discardDraft(tempDsId)
+    form.value.config.settings = def.type === 'git_repo'
+      ? { provider: 'gitea', repo_url: '', branch: '', snapshot_authorized: false }
+      : {}
+    form.value.sync_schedule = def.type === 'git_repo' ? '' : '0 0 */6 * * *'
+    form.value.sync_deletions = !['git_repo', 'wecom_drive'].includes(def.type)
+  }
   form.value.name = t(`datasource.connector.${def.type}`)
   form.value.config.credentials = def.type === "confluence" ? { edition: "server" } : {}
   if (isFeishuFamilyConnector(def.type)) {
@@ -1173,8 +1190,61 @@ function selectType(def: ConnectorDef) {
   step.value = 1
 }
 
+const isGitRepo = computed(() => form.value.type === 'git_repo')
+const gitBusy = computed(() => isGitRepo.value && (submitting.value || removingCredentials.value))
+const gitReadOnlyConfirmed = ref(false)
+const gitToken = computed(() => isGitRepo.value ? form.value.config.credentials.access_token || '' : '')
+watch(gitToken, () => { gitReadOnlyConfirmed.value = false }, { flush: 'sync' })
+watch([
+  () => props.kbId,
+  () => form.value.config.settings.provider,
+  () => form.value.config.settings.repo_url,
+  () => form.value.config.settings.branch,
+], ([, , url], [, , previousUrl]) => {
+  if (!isGitRepo.value || isEdit.value) return
+  form.value.config.settings.snapshot_authorized = false
+  if (url !== previousUrl) {
+    delete form.value.config.credentials.access_token
+    gitReadOnlyConfirmed.value = false
+  }
+}, { flush: 'sync' })
+
+let gitRevision = 0
+watch([
+  isGitRepo, () => isGitRepo.value && form.value.config.settings,
+  gitToken, gitReadOnlyConfirmed, replaceCredentialsMode, credentialsConfigured,
+], () => {
+  gitRevision++
+  if (!isGitRepo.value) return
+  testResult.value = ''
+  testErrorMsg.value = ''
+}, { deep: true, flush: 'sync' })
+
+function gitCredentials() {
+  return gitToken.value ? { access_token: gitToken.value, read_only_confirmed: gitReadOnlyConfirmed.value } : {}
+}
+
+const gitReady = computed(() => {
+  if (replaceCredentialsMode.value && !gitToken.value) return false
+  if (gitToken.value && (!gitToken.value.trim() || gitReadOnlyConfirmed.value !== true)) return false
+  const { provider, repo_url, branch, snapshot_authorized } = gitSettings()
+  if (!props.kbId || snapshot_authorized !== true || !['gitea', 'gitlab'].includes(provider)) return false
+  if (!branch || branch === 'HEAD' || /^refs\/|\s/.test(branch)) return false
+  if (!/^https:\/\/[^@/?#\s]+\/[^?#\s]+$/i.test(repo_url)) return false
+  if (!props.dataSource) return true
+  const saved = props.dataSource.config?.settings
+  return saved?.snapshot_authorized === true && provider === saved.provider && repo_url === saved.repo_url
+    && branch === saved.branch && (!props.dataSource.knowledge_base_id || props.dataSource.knowledge_base_id === props.kbId)
+})
+
+function gitSettings() {
+  const { provider, repo_url, branch, snapshot_authorized } = form.value.config.settings
+  return { provider, repo_url, branch, snapshot_authorized }
+}
+
 // --- Test connection ---
 async function testConnection() {
+  if (isGitRepo.value && (!gitReady.value || gitBusy.value)) return false
   syncRssAuthHeadersToCredentials()
   syncConfluencePublicFieldsToSettings()
   if (!validateRssFeedUrls()) return
@@ -1190,7 +1260,9 @@ async function testConnection() {
   }
 
   const ownSession = drawerSession
-  const current = () => ownSession === drawerSession && (form.value.type !== 'wecom_drive' || step.value === 1)
+  const gitTest = isGitRepo.value ? gitRevision : undefined
+  const current = () => ownSession === drawerSession && step.value === 1
+    && (gitTest === undefined || gitTest === gitRevision)
   testing.value = true
   testResult.value = ''
   testErrorMsg.value = ''
@@ -1198,12 +1270,19 @@ async function testConnection() {
     // The main update endpoint ignores credentials. Only use the saved
     // connection when keeping its credentials; test replacements directly
     // without persisting them until the user saves the data source.
-    if (isEdit.value && tempDsId.value && !needsConnectionTest()) {
+    if (isGitRepo.value && props.dataSource && !replaceCredentialsMode.value) {
+      await validateConnection(props.dataSource.id, 'git_repo')
+    } else if (isGitRepo.value) {
+      await validateCredentials('git_repo', gitCredentials(), {
+        knowledge_base_id: props.kbId, settings: gitSettings(),
+      })
+    } else if (isEdit.value && tempDsId.value && !needsConnectionTest()) {
       if (form.value.type !== 'wecom_drive') {
         await updateDataSource(tempDsId.value, {
           ...form.value,
           knowledge_base_id: props.kbId,
         } as any)
+        if (!current()) return false
       }
       await validateConnection(tempDsId.value, form.value.type)
     } else {
@@ -1221,7 +1300,7 @@ async function testConnection() {
   } catch (e: any) {
     if (!current()) return false
     testResult.value = 'error'
-    testErrorMsg.value = dataSourceError(e)
+    testErrorMsg.value = isGitRepo.value ? t('datasource.connectionFailed') : dataSourceError(e)
     MessagePlugin.error(t('datasource.testFailed'))
   } finally {
     if (ownSession === drawerSession) testing.value = false
@@ -1334,6 +1413,7 @@ async function ensureTempDataSource(persist = false): Promise<string> {
 }
 
 async function loadResources() {
+  if (isGitRepo.value) return
   loadingResources.value = true
   unavailableResourceIds.value = []
   try {
@@ -1577,10 +1657,12 @@ function validateStep1Fields(): boolean {
 }
 
 async function nextStep() {
+  if (isGitRepo.value) return
   if (step.value === 1) {
     if (!validateStep1Fields()) return
     if (needsConnectionTest() && testResult.value !== 'success') {
-      if (!await testConnection()) return
+      const session = drawerSession
+      if (!await testConnection() || session !== drawerSession || step.value !== 1) return
     }
   }
   if (step.value === 2 && isDriveConnector(form.value.type)) {
@@ -1634,6 +1716,7 @@ async function nextStep() {
 }
 
 function prevStep() {
+  if (step.value === 1) invalidateDrawerSession()
   step.value--
 }
 
@@ -1692,8 +1775,48 @@ async function commitCredentialsIfNeeded(dsId: string): Promise<boolean> {
   }
 }
 
+async function saveGitRepo() {
+  const name = form.value.name.trim()
+  if (props.dataSource) {
+    const { id, name: savedName } = props.dataSource
+    if (replaceCredentialsMode.value) {
+      await putDataSourceCredentials(id, gitCredentials(), 'git_repo')
+      if (name !== savedName) emit('refresh')
+      credentialsConfigured.value = true
+      replaceCredentialsMode.value = false
+      form.value.config.credentials = {}
+    }
+    if (name !== savedName) await updateDataSource(id, { name })
+    return
+  }
+  await createDataSource({
+    name, type: 'git_repo', knowledge_base_id: props.kbId,
+    sync_schedule: '', sync_deletions: false,
+    config: {
+      type: 'git_repo', settings: gitSettings(),
+      ...(gitToken.value && { credentials: gitCredentials() }),
+    },
+  })
+}
+
 // --- Final submit ---
 async function handleSubmit() {
+  if (isGitRepo.value) {
+    if (!gitReady.value || !form.value.name.trim() || gitBusy.value || testing.value || pendingRemoveCredentials.value) return
+    submitting.value = true
+    try {
+      await saveGitRepo()
+      form.value.config.credentials = {}
+      MessagePlugin.success(t('datasource.gitRepo.saved'))
+      emit('saved')
+      visible.value = false
+    } catch {
+      MessagePlugin.error(t('datasource.saveFailed'))
+    } finally {
+      submitting.value = false
+    }
+    return
+  }
   form.value.config.resource_ids = selectedResourceIds.value
   submitting.value = true
   try {
@@ -1755,11 +1878,13 @@ async function handleSubmit() {
 }
 
 function handleClose() {
-  if (!savingWecom.value) visible.value = false
+  if (!savingWecom.value && !gitBusy.value) visible.value = false
 }
 
 async function handleDrawerConfirm() {
-  if (step.value === 1 || step.value === 2) {
+  if (step.value === 1 && isGitRepo.value) {
+    await handleSubmit()
+  } else if (step.value === 1 || step.value === 2) {
     await nextStep()
   } else if (step.value === 3) {
     handleSubmit()
@@ -1887,8 +2012,7 @@ function resourceRowState(id: string): CheckState {
 const stepTitles = computed(() => [
   t('datasource.step.selectType'),
   t('datasource.step.credentials'),
-  t('datasource.step.resources'),
-  t('datasource.step.strategy'),
+  ...(isGitRepo.value && step.value === 1 ? [] : [t('datasource.step.resources'), t('datasource.step.strategy')]),
 ])
 
 const drawerTitle = computed(() =>
@@ -1898,6 +2022,7 @@ const drawerTitle = computed(() =>
 const drawerDescription = computed(() => stepTitles.value[step.value] ?? '')
 
 const drawerConfirmText = computed(() => {
+  if (isGitRepo.value) return t('datasource.save')
   if (step.value === 3) {
     return isEdit.value ? t('datasource.save') : t('datasource.createAndSync')
   }
@@ -1914,8 +2039,9 @@ const drawerConfirmText = computed(() => {
     :class="[form.type ? `datasource-editor-drawer datasource-editor-drawer--${form.type}` : 'datasource-editor-drawer', { 'ds-fixed-step': step === 2 && !isGitLabConnector(form.type) }]"
     :hide-footer="step === 0"
     :confirm-text="drawerConfirmText"
+    :confirm-disabled="isGitRepo && (!gitReady || !form.name.trim() || pendingRemoveCredentials)"
     :confirm-loading="submitting || (step === 1 && testing)"
-    :cancel-disabled="savingWecom"
+    :cancel-disabled="savingWecom || gitBusy"
     storage-key="setting-drawer:width:datasource-editor"
     width="640px"
     @confirm="handleDrawerConfirm"
@@ -1930,10 +2056,10 @@ const drawerConfirmText = computed(() => {
     </template>
 
     <template v-if="step === 1" #footer-left>
-      <t-button v-if="!isEdit" variant="outline" @click="step = 0">
+      <t-button v-if="!isEdit" variant="outline" :disabled="gitBusy" @click="prevStep">
         {{ t('datasource.back') }}
       </t-button>
-      <t-button variant="outline" :loading="testing" @click="testConnection">
+      <t-button variant="outline" :loading="testing" :disabled="gitBusy || (isGitRepo && !gitReady)" @click="testConnection">
         <template #icon>
           <t-icon
             v-if="!testing && testResult === 'success'"
@@ -2091,6 +2217,28 @@ const drawerConfirmText = computed(() => {
           <label class="form-label required">{{ t('datasource.nameLabel') }}</label>
           <t-input v-model="form.name" :placeholder="t('datasource.namePlaceholder')" />
         </div>
+      </section>
+
+      <section v-if="isGitRepo" class="setting-drawer__section">
+        <div class="form-item">
+          <label class="form-label required">{{ t('datasource.gitRepo.provider') }}</label>
+          <t-select v-model="form.config.settings.provider" :disabled="isEdit">
+            <t-option value="gitea" label="Gitea" />
+            <t-option value="gitlab" label="GitLab" />
+          </t-select>
+        </div>
+        <div class="form-item">
+          <label class="form-label required">{{ t('datasource.gitRepo.url') }}</label>
+          <t-input v-model="form.config.settings.repo_url" :disabled="isEdit" placeholder="https://git.example.org/team/docs.git" />
+        </div>
+        <div class="form-item">
+          <label class="form-label required">{{ t('datasource.gitRepo.branch') }}</label>
+          <t-input v-model="form.config.settings.branch" :disabled="isEdit" placeholder="main" />
+        </div>
+        <t-checkbox v-model="form.config.settings.snapshot_authorized" :disabled="isEdit">
+          {{ t('datasource.gitRepo.authorize') }}
+        </t-checkbox>
+        <p class="form-desc">{{ t('datasource.gitRepo.preview') }}</p>
       </section>
 
       <section v-if="form.type === 'rss'" class="setting-drawer__section">
@@ -2255,6 +2403,9 @@ const drawerConfirmText = computed(() => {
               <p v-if="field.hintKey" class="form-desc">{{ t(field.hintKey) }}</p>
             </template>
           </div>
+          <t-checkbox v-if="isGitRepo && gitToken" v-model="gitReadOnlyConfirmed">
+            {{ t('datasource.gitRepo.readOnly') }}
+          </t-checkbox>
           <div v-if="isEdit && replaceCredentialsMode" class="credential-edit-actions">
             <t-button size="small" variant="text" @click="cancelReplaceCredentials">
               {{ t('common.cancel') }}
@@ -2277,7 +2428,7 @@ const drawerConfirmText = computed(() => {
     </section>
 
     <!-- Step 2: Select resources -->
-    <section v-if="step === 2" class="setting-drawer__section ds-resource-section">
+    <section v-if="step === 2 && !isGitRepo" class="setting-drawer__section ds-resource-section">
       <template v-if="isGitLabConnector(form.type)">
         <h4 class="setting-drawer__section-title">{{ t('datasource.gitlab.projects') }}</h4>
         <p class="ds-resource-hint">{{ t('datasource.gitlab.projectsHint') }}</p>
@@ -2602,7 +2753,7 @@ const drawerConfirmText = computed(() => {
     </section>
 
     <!-- Step 3: Sync strategy -->
-    <template v-if="step === 3">
+    <template v-if="step === 3 && !isGitRepo">
       <section class="setting-drawer__section">
         <h4 class="setting-drawer__section-title">{{ t('datasource.syncScheduleLabel') }}</h4>
         <t-select v-model="form.sync_schedule">

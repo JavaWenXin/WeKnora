@@ -130,8 +130,12 @@ export function validateConnection(id: string, type?: string) {
 }
 
 // Validate credentials without persisting (during creation or credential replacement).
-export function validateCredentials(type: string, credentials: Record<string, any>) {
-  return post('/api/v1/datasource/validate-credentials', { type, credentials }, validationRequestConfig(type))
+export function validateCredentials(
+  type: string,
+  credentials: Record<string, any>,
+  target?: { knowledge_base_id: string; settings: Record<string, unknown> },
+) {
+  return post('/api/v1/datasource/validate-credentials', { type, credentials, ...target }, validationRequestConfig(type))
 }
 
 // listResources lists selectable resources for a data source. Pass parentId to

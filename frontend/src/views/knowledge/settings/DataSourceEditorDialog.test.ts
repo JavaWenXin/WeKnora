@@ -35,6 +35,7 @@ async function fixture({
   detailDataSource = null,
   updateFails = false,
   syncGate,
+  validationGate,
 }: {
   configured?: boolean
   create?: boolean
@@ -47,13 +48,16 @@ async function fixture({
   detailDataSource?: any
   updateFails?: boolean
   syncGate?: Promise<void>
+  validationGate?: Promise<void>
 } = {}) {
   const calls: Array<{ method: string; args: any[] }> = []
   const warnings: string[] = []
   let storedToken = configured ? 'expired-token' : ''
   const api = {
-    async validateCredentials(type: string, credentials: Record<string, string>) {
-      calls.push({ method: 'validateCredentials', args: [type, { ...credentials }] })
+    async validateCredentials(type: string, credentials: Record<string, unknown>, ...target: unknown[]) {
+      calls.push({ method: 'validateCredentials', args: [type, { ...credentials }, ...JSON.parse(JSON.stringify(target))] })
+      if (validationGate) await validationGate
+      if (type === 'git_repo') return
       if (type === 'wecom_drive') return
       if (type !== 'confluence' && credentials.access_token !== 'rotated-token') throw new Error('gitlab API /user: status 401')
     },
@@ -74,6 +78,10 @@ async function fixture({
     async createDataSource(data: any) {
       calls.push({ method: 'createDataSource', args: [JSON.parse(JSON.stringify(data))] })
       return { data: { id: 'source-temp' } }
+    },
+    async deleteDataSourceCredentials(id: string) {
+      calls.push({ method: 'deleteDataSourceCredentials', args: [id] })
+      storedToken = ''
     },
     async deleteDataSource(id: string) {
       calls.push({ method: 'deleteDataSource', args: [id] })
@@ -155,7 +163,7 @@ async function fixture({
     vm.form.config.credentials = { base_url: 'https://gitlab.example.com', access_token: token }
     await nextTick()
   }
-  return { vm, calls, warnings, replace, storedToken: () => storedToken, close: () => app.unmount() }
+  return { vm, props, calls, warnings, replace, storedToken: () => storedToken, close: () => app.unmount() }
 }
 
 test('rotated GitLab credentials are tested without updating the saved data source', async () => {
@@ -1223,3 +1231,220 @@ test('unavailable Feishu selection refreshes deleted item title when list snapsh
     assert.ok(f.calls.some(c => c.method === 'getDataSource' && c.args[0] === 'ds-feishu-stale'))
   } finally { f.close() }
 })
+
+const gitSettings = {
+  provider: 'gitea', repo_url: 'https://git.example.org/team/docs.git', branch: 'main', snapshot_authorized: true,
+}
+
+test('Git repository requires snapshot authorization and saves anonymously without resources or sync', async () => {
+  const f = await fixture({ create: true })
+  try {
+    const git = f.vm.connectorDefs.find((def: any) => def.type === 'git_repo')
+    assert.ok(git?.available)
+    f.vm.selectType(git)
+    f.vm.form.name = 'docs'
+    Object.assign(f.vm.form.config.settings, { ...gitSettings, snapshot_authorized: false })
+    await f.vm.testConnection()
+    await f.vm.handleDrawerConfirm()
+    assert.equal(f.calls.length, 0)
+    f.vm.form.config.settings.snapshot_authorized = true
+    assert.equal(f.vm.drawerConfirmText, 'datasource.save')
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls, [{ method: 'createDataSource', args: [{
+      name: 'docs', type: 'git_repo', knowledge_base_id: 'kb-one', sync_schedule: '', sync_deletions: false,
+      config: { type: 'git_repo', settings: gitSettings },
+    }] }])
+  } finally { f.close() }
+})
+
+const gitCredentials = { access_token: 'rotated-token', read_only_confirmed: true }
+
+test('changing repository URL drops the previous Git token before reauthorization', async () => {
+  const f = await fixture({ create: true })
+  try {
+    f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === 'git_repo'))
+    const { settings } = f.vm.form.config
+    Object.assign(settings, gitSettings)
+    f.vm.form.config.credentials.access_token = 'first'
+    f.vm.gitReadOnlyConfirmed = true
+    await f.vm.testConnection()
+    assert.equal(f.vm.testResult, 'success')
+    settings.repo_url = 'https://other.example.org/team/docs.git'
+    assert.equal(f.vm.testResult, '')
+    assert.equal(settings.snapshot_authorized, false)
+    assert.ok(!f.vm.form.config.credentials.access_token)
+    assert.equal(f.vm.gitReadOnlyConfirmed, false)
+    settings.snapshot_authorized = true
+    await f.vm.testConnection()
+    assert.deepEqual(f.calls[1].args[1], {})
+    f.vm.form.config.credentials.access_token = 'second'
+    f.vm.gitReadOnlyConfirmed = true
+    settings.branch = 'dev'
+    settings.snapshot_authorized = true
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls[2].args[0].config.credentials, { access_token: 'second', read_only_confirmed: true })
+  } finally { f.close() }
+})
+
+test('new Git token requires fresh read-only confirmation for temporary validation and creation', async () => {
+  const f = await fixture({ create: true })
+  try {
+    f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === 'git_repo'))
+    Object.assign(f.vm.form.config.settings, gitSettings)
+    f.vm.form.config.credentials.access_token = 'first'
+    f.vm.gitReadOnlyConfirmed = true
+    f.vm.form.config.credentials.access_token = 'rotated-token'
+    await f.vm.testConnection()
+    await f.vm.handleDrawerConfirm()
+    assert.equal(f.calls.length, 0)
+    f.vm.gitReadOnlyConfirmed = true
+    await f.vm.testConnection()
+    assert.deepEqual([...f.calls], [{ method: 'validateCredentials', args: ['git_repo', gitCredentials, {
+      knowledge_base_id: 'kb-one', settings: gitSettings,
+    }] }])
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['validateCredentials', 'createDataSource'])
+    assert.deepEqual(f.calls[1].args[0].config, { type: 'git_repo', settings: gitSettings, credentials: gitCredentials })
+  } finally { f.close() }
+})
+
+test('Git edit tests stored credentials without writes and only submits the new name', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    assert.equal(f.vm.form.config.credentials.access_token, undefined)
+    assert.equal(f.vm.testResult, '')
+    f.vm.form.name = 'renamed'
+    await f.vm.testConnection()
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls, [
+      { method: 'validateConnection', args: ['source-one', 'git_repo'] },
+      { method: 'updateDataSource', args: ['source-one', { name: 'renamed' }] },
+    ])
+  } finally { f.close() }
+})
+
+test('Git replacement stays temporary until save and uses the credential endpoint only', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    f.vm.enterReplaceCredentials()
+    await f.vm.handleDrawerConfirm()
+    f.vm.form.config.credentials.access_token = 'rotated-token'
+    await f.vm.handleDrawerConfirm()
+    assert.equal(f.calls.length, 0)
+    f.vm.gitReadOnlyConfirmed = true
+    await f.vm.testConnection()
+    assert.equal(f.storedToken(), 'expired-token')
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls, [
+      { method: 'validateCredentials', args: ['git_repo', gitCredentials, { knowledge_base_id: 'kb-one', settings: gitSettings }] },
+      { method: 'putDataSourceCredentials', args: ['source-one', gitCredentials, 'git_repo'] },
+    ])
+    assert.equal(f.vm.form.config.credentials.access_token, undefined)
+  } finally { f.close() }
+})
+
+test('Git token removal refreshes the list and permits anonymous validation', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    f.vm.requestRemoveCredentials()
+    assert.equal(f.calls.length, 0)
+    await f.vm.confirmRemoveCredentials()
+    await f.vm.testConnection()
+    assert.deepEqual(f.calls, [
+      { method: 'deleteDataSourceCredentials', args: ['source-one'] },
+      { method: 'refresh', args: [] },
+      { method: 'validateConnection', args: ['source-one', 'git_repo'] },
+    ])
+    assert.equal(f.vm.credentialsConfigured, false)
+  } finally { f.close() }
+})
+
+test('changing the Git target invalidates authorization and a pending test, then GitLab keeps its own workflow', async () => {
+  const f = await fixture({ create: true })
+  try {
+    const select = (type: string) => f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === type))
+    select('git_repo')
+    Object.assign(f.vm.form.config.settings, gitSettings)
+    const pending = f.vm.testConnection()
+    f.vm.form.config.settings.branch = 'dev'
+    await pending
+    assert.equal(f.vm.form.config.settings.snapshot_authorized, false)
+    assert.equal(f.vm.testResult, '')
+    select('gitlab')
+    f.vm.form.config.credentials = { base_url: 'https://gitlab.example.org', access_token: 'rotated-token' }
+    await f.vm.nextStep()
+    f.vm.gitlabProjects[0].project_id = '42'
+    await f.vm.nextStep()
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['validateCredentials', 'validateCredentials', 'createDataSource', 'triggerSync'])
+    const payload = f.calls[2].args[0]
+    assert.equal(payload.type, 'gitlab')
+    assert.equal(payload.sync_deletions, true)
+    assert.ok(payload.sync_schedule)
+    assert.deepEqual(Object.keys(payload.config.settings), ['projects'])
+  } finally { f.close() }
+})
+
+test('Git rejects embedded credentials and cannot retarget a saved binding', async () => {
+  const f = await fixture({ create: true })
+  try {
+    f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === 'git_repo'))
+    Object.assign(f.vm.form.config.settings, { ...gitSettings, repo_url: 'https://user:secret@git.example.org/team/docs.git' })
+    await f.vm.testConnection()
+    await f.vm.handleDrawerConfirm()
+    assert.equal(f.calls.length, 0)
+  } finally { f.close() }
+  const edit = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    edit.vm.selectType(edit.vm.connectorDefs.find((def: any) => def.type === 'gitlab'))
+    assert.equal(edit.vm.form.type, 'git_repo')
+    edit.vm.form.config.settings.branch = 'other'
+    edit.vm.form.name = 'other'
+    await edit.vm.testConnection()
+    await edit.vm.handleDrawerConfirm()
+    assert.equal(edit.calls.length, 0)
+  } finally { edit.close() }
+})
+
+test('Git save cannot switch to another connector and trigger sync while creation is pending', async () => {
+  const f = await fixture({ create: true })
+  try {
+    f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === 'git_repo'))
+    Object.assign(f.vm.form.config.settings, gitSettings)
+    const save = f.vm.handleDrawerConfirm()
+    f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === 'gitlab'))
+    await save
+    assert.deepEqual(f.calls.map(c => c.method), ['createDataSource'])
+  } finally { f.close() }
+})
+
+for (const action of ['switch to Git', 'reselect GitLab', 'reopen GitLab', 'go back']) {
+  test(`pending GitLab validation cannot advance the wizard after ${action}`, async () => {
+    let release!: () => void
+    const validationGate = new Promise<void>(resolve => { release = resolve })
+    const f = await fixture({ create: true, validationGate })
+    try {
+      const select = (type: string) => f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === type))
+      select('gitlab')
+      f.vm.form.config.credentials = { base_url: 'https://gitlab.example.org', access_token: 'rotated-token' }
+      const pending = f.vm.handleDrawerConfirm()
+      assert.equal(f.vm.testing, true)
+      if (action === 'reopen GitLab') {
+        f.props.visible = false
+        await nextTick()
+        f.props.visible = true
+        await nextTick()
+      } else {
+        f.vm.prevStep()
+      }
+      if (action !== 'go back') select(action === 'switch to Git' ? 'git_repo' : 'gitlab')
+      release()
+      await pending
+      await flush()
+      assert.equal(f.vm.step, action === 'go back' ? 0 : 1)
+      assert.equal(f.vm.testResult, '')
+      assert.equal(f.vm.testing, false)
+      assert.deepEqual(f.calls.map(c => c.method), ['validateCredentials'])
+    } finally { f.close() }
+  })
+}

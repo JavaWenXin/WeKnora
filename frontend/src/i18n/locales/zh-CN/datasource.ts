@@ -658,6 +658,18 @@ export default {
     connectionFailed: '连接失败',
     isRequired: '为必填项',
     credentialsLabel: '凭证',
+    gitRepo: {
+      manual: '仅手动同步',
+      provider: '服务商',
+      url: '仓库地址（HTTPS）',
+      branch: '分支短名',
+      authorize: '我确认允许缓存此分支的完整快照，目标知识库的所有读者均已获得访问授权。',
+      token: '只读访问令牌（公开仓库可留空）',
+      readOnly: '我已在 Git 服务端核实此令牌仅有仓库读取权限。',
+      preview: '手动同步前须确认预览。G03 开放预览前无法同步。',
+      requiresPreview: '同步前需确认预览',
+      saved: 'Git 仓库配置已保存',
+    },
     gitlab: {
       baseUrl: 'GitLab 地址',
       accessToken: '个人访问令牌',
@@ -880,6 +892,7 @@ export default {
       dingtalk: '同步钉钉知识库中的在线文档',
       ima: '同步腾讯 IMA 知识库中的文档、笔记与文件（暂不支持 AI 会话与视频解析）',
       rss: '同步 RSS / Atom 订阅源中的文章',
+      git_repo: '绑定 Gitea 或 GitLab 仓库的一个分支',
       gitlab: '同步 GitLab 项目中的文件',
       nextcloud: '通过 WebDAV 同步 Nextcloud 中的目录与文件',
       seafile: '同步 Seafile 资料库中的目录与文件'
@@ -896,6 +909,7 @@ export default {
       dingtalk: '钉钉文档',
       ima: '腾讯 IMA',
       rss: 'RSS / Atom 订阅',
+      git_repo: 'Git 仓库',
       gitlab: 'GitLab',
       nextcloud: 'Nextcloud',
       seafile: 'Seafile'

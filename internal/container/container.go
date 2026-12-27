@@ -66,6 +66,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/datasource/connector/feishu/core"
 	"github.com/Tencent/WeKnora/internal/datasource/connector/feishu/drive"
 	"github.com/Tencent/WeKnora/internal/datasource/connector/feishu/wiki"
+	gitRepoConnector "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	gitlabConnector "github.com/Tencent/WeKnora/internal/datasource/connector/gitlab"
 	imaConnector "github.com/Tencent/WeKnora/internal/datasource/connector/ima"
 	nextcloudConnector "github.com/Tencent/WeKnora/internal/datasource/connector/nextcloud"
@@ -576,6 +577,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	logger.Debugf(ctx, "[Container] Registering data source sync framework...")
 	must(container.Provide(initConnectorRegistry))
 	must(container.Provide(datasource.NewScheduler))
+	must(container.Provide(initGitSnapshotCache))
 	must(container.Provide(service.NewDataSourceService))
 	must(container.Invoke(startDataSourceScheduler))
 	logger.Debugf(ctx, "[Container] Data source sync framework registered")
@@ -2227,6 +2229,22 @@ func registerIMService(imService *imPkg.Service, cleaner interfaces.ResourceClea
 	})
 }
 
+func initGitSnapshotCache(cleaner interfaces.ResourceCleaner) (service.GitSnapshotCache, error) {
+	root := os.Getenv("GIT_SNAPSHOT_CACHE_ROOT")
+	if root == "" {
+		return nil, nil
+	}
+	cache, err := gitRepoConnector.NewSnapshotCache(gitRepoConnector.CacheOptions{
+		Root: root, MaxBytes: 256 << 20, MaxTransfer: 32 << 20, MaxExpanded: 96 << 20, MaxEntries: 20000,
+		Timeout: 90 * time.Second, Idle: 15 * time.Minute,
+	})
+	if err != nil {
+		return nil, err
+	}
+	cleaner.RegisterWithName("GitSnapshotCache", func() error { cache.Close(); return nil })
+	return cache, nil
+}
+
 // initConnectorRegistry creates and populates the connector registry with all available connectors.
 // Aggregates registration errors via errors.Join so a misconfigured or duplicated connector fails
 // container initialization loudly instead of silently disabling the feature at runtime.
@@ -2270,6 +2288,9 @@ func initConnectorRegistry() (*datasource.ConnectorRegistry, error) {
 	}
 	if err := registry.Register(rssConnector.NewConnector()); err != nil {
 		errs = errors.Join(errs, fmt.Errorf("register rss connector: %w", err))
+	}
+	if err := registry.Register(gitRepoConnector.NewConnector()); err != nil {
+		errs = errors.Join(errs, fmt.Errorf("register git_repo connector: %w", err))
 	}
 	if err := registry.Register(gitlabConnector.NewConnector()); err != nil {
 		errs = errors.Join(errs, fmt.Errorf("register gitlab connector: %w", err))

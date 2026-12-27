@@ -1,0 +1,573 @@
+package git_repo
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/utils"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/format/packfile"
+	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
+	"github.com/go-git/go-git/v5/plumbing/transport"
+)
+
+type CacheOptions struct {
+	Root                               string
+	MaxBytes, MaxTransfer, MaxExpanded int64
+	MaxEntries                         int
+	Timeout, Idle                      time.Duration
+}
+
+type SnapshotCache struct {
+	opts   CacheOptions
+	client *gitClient
+}
+
+type cacheKey struct {
+	tenant               uint64
+	source, repo, branch string
+}
+
+func (k cacheKey) name() string {
+	return fmt.Sprintf("%x.pack", sha256.Sum256([]byte(fmt.Sprintf("%d/%q/%q/%q", k.tenant, k.source, k.repo, k.branch))))
+}
+
+func NewSnapshotCache(o CacheOptions) (*SnapshotCache, error) {
+	if !filepath.IsAbs(o.Root) || o.MaxBytes <= 0 || o.MaxTransfer <= 0 || o.MaxExpanded <= 0 || o.MaxEntries <= 0 || o.Timeout <= 0 || o.Idle <= 0 {
+		return nil, errors.New("invalid git cache options")
+	}
+	if err := checkRoot(o.Root); err != nil {
+		return nil, err
+	}
+	return &SnapshotCache{opts: o, client: newGitClient(o.Timeout)}, nil
+}
+
+func (c *SnapshotCache) Close() { c.client.close() }
+
+type snapshot struct {
+	free int64
+	*SnapshotCache
+	session transport.UploadPackSession
+	head    plumbing.Hash
+}
+
+func (c *SnapshotCache) WithSnapshot(ctx context.Context, tenant uint64, source string,
+	load func(context.Context) (*types.DataSourceConfig, error), use func(ctx context.Context, dir, sha string) error,
+) error {
+	if tenant == 0 || strings.TrimSpace(source) == "" || load == nil || use == nil {
+		return errors.New("missing git snapshot identity or callback")
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+	defer cancel()
+	lock, err := lockRoot(ctx, c.opts.Root)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	// A queued request must observe revocation and credential rotation before any I/O.
+	cfg, err := load(ctx)
+	if err != nil {
+		return err
+	}
+	if cfg == nil || cfg.Settings["snapshot_authorized"] != true || len(cfg.Settings) != 4 {
+		return errors.New("missing git snapshot authorization or identity")
+	}
+	token, _ := cfg.Credentials["access_token"].(string)
+	invalidToken := len(cfg.Credentials) > 0 && (strings.TrimSpace(token) == "" || strings.HasPrefix(token, utils.EncPrefix))
+	if invalidToken || len(cfg.ResourceIDs) != 0 || cfg.Type != "" && cfg.Type != types.ConnectorTypeGitRepo {
+		return errors.New("invalid git snapshot configuration")
+	}
+	t, err := parseTarget(cfg)
+	if err != nil {
+		return err
+	}
+	key, err := snapshotKey(tenant, source, t.repoURL, t.branch)
+	if err != nil {
+		return err
+	}
+	free, err := c.sweep(ctx, key.name())
+	if err != nil {
+		return err
+	}
+	session, err := c.client.newUploadPackSession(t, token)
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	transferCtx := context.WithValue(ctx, transferKey{}, &transferBudget{c.opts.MaxTransfer})
+	refs, err := session.AdvertisedReferencesContext(transferCtx)
+	if err != nil {
+		return snapshotError(ctx, err)
+	}
+	head := refs.References[plumbing.NewBranchReferenceName(t.branch).String()]
+	if head.IsZero() || !refs.Capabilities.Supports(capability.Shallow) {
+		return errors.New("git branch or shallow fetch unavailable")
+	}
+	s := snapshot{free, c, session, head}
+	return s.withSnapshot(transferCtx, key, func(dir string) error { return use(ctx, dir, head.String()) })
+}
+
+func snapshotKey(tenant uint64, source, repo, branch string) (cacheKey, error) {
+	u, err := url.Parse(repo)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || tenant == 0 || strings.TrimSpace(source) == "" || branch == "" {
+		return cacheKey{}, errors.New("invalid git snapshot identity")
+	}
+	u.Host = strings.ToLower(strings.TrimSuffix(u.Host, ":443"))
+	u.RawPath = ""
+	return cacheKey{tenant, source, u.String(), branch}, nil
+}
+
+// Keep the lock through soft deletion so queued readers recheck a revoked binding.
+func (c *SnapshotCache) Unlink(ctx context.Context, tenant uint64, source string, cfg *types.DataSourceConfig, remove func(context.Context) error) error {
+	if cfg == nil || remove == nil {
+		return errors.New("missing git unlink configuration or callback")
+	}
+	repo, _ := cfg.Settings["repo_url"].(string)
+	branch, _ := cfg.Settings["branch"].(string)
+	key, err := snapshotKey(tenant, source, repo, branch)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+	defer cancel()
+	lock, err := lockRoot(ctx, c.opts.Root)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := c.sweepWork(ctx, nil); err != nil {
+		return err
+	}
+	path := filepath.Join(c.opts.Root, key.name())
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("invalid git snapshot file")
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	return remove(ctx)
+}
+
+func checkRoot(root string) error {
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil || resolved != root || filepath.Dir(root) == root {
+		return errors.New("git cache requires canonical dedicated directory")
+	}
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("git cache directory must be private")
+	}
+	return nil
+}
+
+var packName = regexp.MustCompile(`^[a-f0-9]{64}\.pack$`)
+var workName = regexp.MustCompile(`^work-[0-9]+$`)
+
+func (c *SnapshotCache) Cleanup(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+	defer cancel()
+	lock, err := lockRoot(ctx, c.opts.Root)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	_, err = c.sweep(ctx, "")
+	return err
+}
+
+func (c *SnapshotCache) sweepWork(ctx context.Context, visitOther func(string, os.FileInfo) error) error {
+	dir, err := os.Open(c.opts.Root)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		files, err := dir.ReadDir(64)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, file := range files {
+			info, err := file.Info()
+			if err != nil {
+				return err
+			}
+			name := file.Name()
+			path := filepath.Join(c.opts.Root, name)
+			if info.IsDir() && workName.MatchString(name) {
+				if err := os.RemoveAll(path); err != nil {
+					return err
+				}
+				continue
+			}
+			if visitOther != nil {
+				if err := visitOther(path, info); err != nil {
+					return err
+				}
+			}
+		}
+	}
+}
+
+func (c *SnapshotCache) sweep(ctx context.Context, want string) (int64, error) {
+	free := c.opts.MaxBytes
+	slots := c.opts.MaxEntries
+	cutoff := time.Now().Add(-c.opts.Idle)
+	err := c.sweepWork(ctx, func(path string, info os.FileInfo) error {
+		name := info.Name()
+		if !info.Mode().IsRegular() || !packName.MatchString(name) {
+			return errors.New("unexpected git cache entry")
+		}
+		if info.ModTime().Before(cutoff) {
+			return os.Remove(path)
+		}
+		if name != want {
+			slots--
+		}
+		if info.Size() > free || name == want && info.Size() > c.opts.MaxTransfer {
+			free = -1
+		} else {
+			free -= info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if free < 0 || slots < 0 || want != "" && slots == 0 {
+		return 0, errQuota
+	}
+	return free, nil
+}
+
+func (s snapshot) readCachedPack(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	limit := min(s.opts.MaxTransfer, s.opts.MaxBytes)
+	data, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) == limit {
+		var extra [1]byte
+		if n, err := f.Read(extra[:]); n != 0 {
+			return nil, errQuota
+		} else if err != io.EOF {
+			return nil, err
+		}
+	}
+	return data, nil
+}
+
+func (s snapshot) withSnapshot(ctx context.Context, key cacheKey, use func(string) error) (result error) {
+	path := filepath.Join(s.opts.Root, key.name())
+	data, err := s.readCachedPack(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	fresh := os.IsNotExist(err)
+	work, err := os.MkdirTemp(s.opts.Root, "work-")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := os.RemoveAll(work); err != nil {
+			result = errors.Join(result, err)
+		}
+	}()
+	dir := filepath.Join(work, "tree")
+
+	if !fresh {
+		err = s.materialize(ctx, data, dir)
+		if err != nil && !errors.Is(err, errPack) {
+			return err
+		}
+		fresh = err != nil
+	}
+	if fresh {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = os.RemoveAll(dir); err != nil {
+			return err
+		}
+		data, err = fetchShallow(ctx, s.session, s.head)
+		if err != nil {
+			return err
+		}
+		s.free -= int64(len(data))
+		if s.free < 0 {
+			return errQuota
+		}
+		if err = s.materialize(ctx, data, dir); err != nil {
+			return err
+		}
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if fresh {
+		temp := filepath.Join(work, "snapshot.pack")
+		if err = os.WriteFile(temp, data, 0600); err != nil {
+			return err
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = os.Rename(temp, path); err != nil {
+			return err
+		}
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = use(dir); err != nil {
+		return err
+	}
+	now := time.Now()
+	if err = os.Chtimes(path, now, now); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func (s snapshot) materialize(ctx context.Context, data []byte, dir string) error {
+	objects, err := s.unpack(ctx, data)
+	if err != nil {
+		return err
+	}
+	if err = os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	return objects.checkout(ctx, s.head, dir, min(s.free, s.opts.MaxExpanded), s.opts.MaxEntries)
+}
+
+var (
+	errPack       = errors.New("invalid git snapshot")
+	errQuota      = errors.New("git snapshot quota exceeded")
+	errCacheWrite = errors.New("cannot write git snapshot tree")
+)
+
+type gitObject struct {
+	base plumbing.Hash
+	kind plumbing.ObjectType
+	data []byte
+}
+
+type objectMap map[plumbing.Hash]gitObject
+
+type objectWriter struct {
+	ctx context.Context
+	buf bytes.Buffer
+}
+
+func (w *objectWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return w.buf.Write(p)
+}
+
+func (s snapshot) unpack(ctx context.Context, data []byte) (objectMap, error) {
+	// A damaged header must not turn a recoverable cache miss into a quota error.
+	end := len(data) - sha1.Size
+	if end < 12 {
+		return nil, errPack
+	}
+	sum := sha1.Sum(data[:end])
+	if !bytes.Equal(sum[:], data[end:]) {
+		return nil, errPack
+	}
+	scan := packfile.NewScanner(bytes.NewReader(data))
+	_, n, err := scan.Header()
+	if err != nil {
+		return nil, errPack
+	}
+	if int64(n) > int64(s.opts.MaxEntries) {
+		return nil, errQuota
+	}
+	if n == 0 {
+		return nil, errPack
+	}
+	objects := make(objectMap)
+	offsets := make(map[int64]plumbing.Hash)
+	remaining := s.opts.MaxExpanded
+	for range n {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		h, err := scan.NextObjectHeader()
+		if err != nil || h.Length < 0 {
+			return nil, errPack
+		}
+		if h.Length > remaining {
+			return nil, errQuota
+		}
+		remaining -= h.Length
+		w := objectWriter{ctx: ctx}
+		size, _, err := scan.NextObject(&w)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil || size != h.Length {
+			return nil, errPack
+		}
+		obj := gitObject{kind: h.Type, data: w.buf.Bytes()}
+		switch h.Type {
+		case plumbing.OFSDeltaObject, plumbing.REFDeltaObject:
+			ref := h.Reference
+			if h.Type == plumbing.OFSDeltaObject {
+				ref = offsets[h.OffsetReference]
+			}
+			base, ok := objects[ref]
+			if !ok {
+				return nil, errPack
+			}
+			_, prefix := binary.Uvarint(obj.data)
+			if prefix <= 0 {
+				return nil, errPack
+			}
+			expanded, n := binary.Uvarint(obj.data[prefix:])
+			if n <= 0 {
+				return nil, errPack
+			}
+			if expanded > uint64(remaining) {
+				return nil, errQuota
+			}
+			remaining -= int64(expanded)
+			obj.base = ref
+			obj.kind = base.kind
+			obj.data, err = packfile.PatchDelta(base.data, obj.data)
+			if err != nil || uint64(len(obj.data)) != expanded {
+				return nil, errPack
+			}
+		case plumbing.BlobObject, plumbing.TreeObject, plumbing.CommitObject:
+		default:
+			return nil, errPack
+		}
+		id := plumbing.ComputeHash(obj.kind, obj.data)
+		if obj.kind == plumbing.CommitObject && id != s.head {
+			return nil, errPack
+		}
+		if _, duplicate := objects[id]; duplicate {
+			return nil, errPack
+		}
+		objects[id] = obj
+		offsets[h.Offset] = id
+	}
+	if _, err = scan.Checksum(); err != nil || objects[s.head].kind != plumbing.CommitObject {
+		return nil, errPack
+	}
+	if consumed, err := scan.SeekFromStart(0); err != nil || consumed != int64(len(data)) {
+		return nil, errPack
+	}
+	return objects, nil
+}
+
+func (m objectMap) checkout(ctx context.Context, head plumbing.Hash, root string, remaining int64, entries int) error {
+	first, _, _ := bytes.Cut(m[head].data, []byte("\n"))
+	if len(first) != 45 || !bytes.HasPrefix(first, []byte("tree ")) || !plumbing.IsHash(string(first[5:])) {
+		return errPack
+	}
+	// Delta bases are required for reconstruction even when absent from the tree.
+	reached := make(map[plumbing.Hash]bool)
+	mark := func(id plumbing.Hash) {
+		for !id.IsZero() && !reached[id] {
+			reached[id] = true
+			id = m[id].base
+		}
+	}
+	mark(head)
+	var visit func(plumbing.Hash, string, int) error
+	visit = func(id plumbing.Hash, dir string, depth int) error {
+		tree := m[id]
+		if depth > 128 || tree.kind != plumbing.TreeObject {
+			return errPack
+		}
+		mark(id)
+		for data := tree.data; len(data) > 0; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			entries--
+			if entries < 0 {
+				return errQuota
+			}
+			entry, rest, ok := bytes.Cut(data, []byte{0})
+			if !ok || len(rest) < 20 || len(entry) > 262 {
+				return errPack
+			}
+			mode, name, ok := strings.Cut(string(entry), " ")
+			if !ok || !filepath.IsLocal(name) || name == "." || strings.ContainsAny(name, "/\\") || strings.EqualFold(name, ".git") {
+				return errPack
+			}
+			child := plumbing.Hash(rest[:20])
+			data = rest[20:]
+			path := filepath.Join(dir, name)
+			switch mode {
+			case "40000":
+				if err := os.Mkdir(path, 0700); err != nil {
+					return errCacheWrite
+				}
+				if err := visit(child, path, depth+1); err != nil {
+					return err
+				}
+			case "100644", "100755":
+				obj := m[child]
+				remaining -= int64(len(obj.data))
+				if remaining < 0 {
+					return errQuota
+				}
+				if obj.kind != plumbing.BlobObject {
+					return errPack
+				}
+				mark(child)
+				f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+				if err != nil {
+					return errCacheWrite
+				}
+				_, err = f.Write(obj.data)
+				if f.Close() != nil || err != nil {
+					return errCacheWrite
+				}
+			default:
+				return errPack
+			}
+		}
+		return nil
+	}
+	if err := visit(plumbing.NewHash(string(first[5:])), root, 0); err != nil {
+		return err
+	}
+	if len(reached) != len(m) {
+		return errPack
+	}
+	return nil
+}

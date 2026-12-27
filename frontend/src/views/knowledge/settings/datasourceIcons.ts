@@ -23,6 +23,9 @@ export const datasourceIconMap: Record<string, string> = {
   wecom_drive: wecomIcon,
   rss: rssIcon,
   confluence: confluenceIcon,
+  git_repo: 'data:image/svg+xml,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#e45030" stroke-width="2"><path d="M6 7v10m0-2c0-5 12 0 12-8"/><circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="6" cy="19" r="2"/></svg>',
+  ),
   gitlab: gitlabIcon,
   ima: imaIcon,
   seafile: seafileIcon,

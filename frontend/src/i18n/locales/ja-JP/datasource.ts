@@ -403,6 +403,18 @@ export default {
     connectionFailed: '接続に失敗しました',
     isRequired: 'は必須です',
     credentialsLabel: '認証情報',
+    gitRepo: {
+      manual: '手動同期のみ',
+      provider: 'プロバイダー',
+      url: 'リポジトリ URL（HTTPS）',
+      branch: 'ブランチの短縮名',
+      authorize: 'ブランチ全体のスナップショットのキャッシュを許可し、対象ナレッジベースの全閲覧者にアクセス権があることを確認しました。',
+      token: '読み取り専用トークン（公開リポジトリでは省略可）',
+      readOnly: 'このトークンの権限がリポジトリの読み取りのみであることを Git サーバーで確認しました。',
+      preview: '手動同期にはプレビューの確認が必要です。G03 でプレビューが有効になるまで同期できません。',
+      requiresPreview: '同期前にプレビューの確認が必要です',
+      saved: 'Git リポジトリの設定を保存しました',
+    },
     gitlab: {
       baseUrl: 'GitLab URL',
       accessToken: 'パーソナルアクセストークン',
@@ -538,6 +550,7 @@ export default {
       dingtalk: 'DingTalkドキュメント',
       rss: 'RSS / Atomフィード',
       ima: 'Tencent IMA',
+      git_repo: 'Git リポジトリ',
       gitlab: 'GitLab',
       nextcloud: 'Nextcloud',
       seafile: 'Seafile'
@@ -554,6 +567,7 @@ export default {
       dingtalk: 'DingTalkナレッジベースのオンラインドキュメントを同期',
       rss: 'RSS / Atomフィードから記事を同期します',
       ima: 'Tencent IMAのナレッジベースからドキュメント、ノート、ファイルを同期します（AIセッションと動画の解析は非対応）',
+      git_repo: 'Gitea または GitLab の単一ブランチを接続',
       gitlab: 'GitLabプロジェクトからファイルを同期します',
       nextcloud: 'WebDAV 経由で Nextcloud のフォルダーとファイルを同期',
       seafile: 'Seafileライブラリのフォルダとファイルを同期します'
