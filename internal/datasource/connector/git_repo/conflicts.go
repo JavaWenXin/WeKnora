@@ -1,0 +1,75 @@
+package git_repo
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"path"
+	"strconv"
+	"time"
+
+	"github.com/Tencent/WeKnora/internal/datasource"
+	"github.com/Tencent/WeKnora/internal/types"
+)
+
+func BindingScope(ds *types.DataSource) (string, string, error) {
+	var cfg types.DataSourceConfig
+	if json.Unmarshal(ds.Config, &cfg) != nil {
+		return "", "", datasource.ErrInvalidConfig
+	}
+	raw, _ := cfg.Settings["repo_url"].(string)
+	branch, _ := cfg.Settings["branch"].(string)
+	canonical, err := CanonicalRepoURL(raw)
+	if err != nil || !validBranch(branch) {
+		return "", "", datasource.ErrInvalidConfig
+	}
+	return canonical, branch, nil
+}
+
+func Conflict(docs types.GitDocuments, source, external string, b types.GitBinding, c types.GitChange) string {
+	if b.DataSourceID != "" && b.DataSourceID != source {
+		return "other_source"
+	}
+	if b.IntentID != "" {
+		return "publication_in_progress"
+	}
+	if b.ManuallyModified {
+		return "manually_modified"
+	}
+	for _, id := range docs.External[external] {
+		if id != b.KnowledgeID {
+			return "existing_source"
+		}
+	}
+	if c.FileHash != "" && docs.Hashes[c.FileHash] {
+		return "manual_copy"
+	}
+	if b.KnowledgeID != "" {
+		doc, found := docs.ByID[b.KnowledgeID]
+		if !found && b.FileHash == "" {
+			return ""
+		}
+		if doc.ManuallyEdited || doc.EditedChunks || b.TargetVersion != "" && doc.UpdatedAt.UTC().Format(time.RFC3339Nano) != b.TargetVersion {
+			return "manually_modified"
+		}
+		if !found || doc.SourceID != source || doc.ExternalID != external || b.FileHash != "" && (doc.FileHash != b.FileHash || doc.FileName != path.Base(c.Path)) {
+			return "manually_modified"
+		}
+		return ""
+	}
+	if docs.Names[path.Base(c.Path)] {
+		return "manual_name"
+	}
+	return ""
+}
+
+func ConfigVersion(ds *types.DataSource, limit int64) string {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	for _, value := range []string{ds.UpdatedAt.UTC().String(), string(ds.Config), types.GitProcessingVersion, strconv.FormatInt(limit, 10)} {
+		if enc.Encode(value) != nil {
+			return ""
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}

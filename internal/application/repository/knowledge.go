@@ -64,6 +64,18 @@ func normalizeKnowledgeTimes(knowledge *types.Knowledge) {
 
 // CreateKnowledge creates knowledge
 func (r *knowledgeRepository) CreateKnowledge(ctx context.Context, knowledge *types.Knowledge) error {
+	if knowledge.Channel != types.ConnectorTypeGitRepo {
+		return r.insertKnowledge(ctx, knowledge)
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := guardGitWrite(ctx, tx, nil, knowledge); err != nil {
+			return err
+		}
+		return (&knowledgeRepository{db: tx}).insertKnowledge(ctx, knowledge)
+	})
+}
+
+func (r *knowledgeRepository) insertKnowledge(ctx context.Context, knowledge *types.Knowledge) error {
 	knowledge.ErrorMessage = common.CleanInvalidUTF8(knowledge.ErrorMessage)
 	normalizeKnowledgeTimes(knowledge)
 	err := r.db.WithContext(ctx).Create(knowledge).Error

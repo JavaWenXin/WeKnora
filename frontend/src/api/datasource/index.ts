@@ -164,6 +164,17 @@ export function resolveResourceAncestors(id: string, resourceIds: string[]) {
 
 export type GitChangeKind = 'added' | 'updated' | 'unchanged' | 'pending_disable' | 'conflict' | 'skipped'
 
+export interface GitChange {
+  path: string
+  kind: GitChangeKind
+  reason?: string
+  blob_id?: string
+  file_hash?: string
+  size: number
+  binding_version?: number
+  create_separate?: boolean
+}
+
 export interface GitPreview {
   id: string
   expires_at: string
@@ -176,7 +187,7 @@ export interface GitPreview {
   zero_matches: boolean
   confirmable: boolean
   counts: Record<GitChangeKind, number>
-  changes: { path: string; kind: GitChangeKind; reason?: string; blob_id?: string; size: number; binding_version?: number }[]
+  changes: GitChange[]
   page: number
   page_size: number
   total: number
@@ -185,26 +196,50 @@ export interface GitPreview {
 export interface GitPreviewTask {
   id: string
   preview_id: string
-  status: 'pending'
+  status: 'pending' | 'queued' | 'running' | 'processing' | 'completed' | 'partial' | 'failed'
   confirm_removal: boolean
   created_at: string
+}
+
+export interface GitTaskResult extends GitChange {
+  status: 'queued' | 'submitted' | 'processing' | 'completed' | 'skipped' | 'uncertain' | 'failed'
+  knowledge_id?: string
+  attempt?: number
+  source_url?: string
+  published_sha?: string
+}
+
+export interface GitTaskView extends GitPreviewTask {
+  sha: string
+  page: number
+  page_size: number
+  total: number
+  results: GitTaskResult[]
+}
+
+export function getLatestGitTask(id: string, page: number): Promise<GitTaskView> {
+  return get<GitTaskView>(`/api/v1/datasource/${encodeURIComponent(id)}/git/tasks/latest?page=${page}&page_size=50`)
+}
+
+export function getGitTask(id: string, previewID: string, page: number): Promise<GitTaskView> {
+  return get<GitTaskView>(`${gitPreviewsPath(id)}/${encodeURIComponent(previewID)}/task?page=${page}&page_size=50`)
 }
 
 function gitPreviewsPath(id: string) {
   return `/api/v1/datasource/${encodeURIComponent(id)}/git/previews`
 }
 
-export function previewGit(id: string, include: string[], exclude: string[]): Promise<GitPreview> {
-  return post<GitPreview>(gitPreviewsPath(id), { include, exclude }, { timeout: 120000 })
+export function previewGit(id: string, include: string[], exclude: string[], createSeparate?: string[]): Promise<GitPreview> {
+  return post<GitPreview>(gitPreviewsPath(id), { include, exclude, create_separate: createSeparate }, { timeout: 120000 })
 }
 
 export function getGitPreview(id: string, previewID: string, page: number): Promise<GitPreview> {
   return get<GitPreview>(`${gitPreviewsPath(id)}/${encodeURIComponent(previewID)}?page=${page}`)
 }
 
-export function confirmGit(id: string, previewID: string, confirmRemoval: boolean): Promise<GitPreviewTask> {
+export function confirmGit(id: string, previewID: string, confirmRemoval: boolean, confirmPublish: true): Promise<GitPreviewTask> {
   return post<GitPreviewTask>(`${gitPreviewsPath(id)}/${encodeURIComponent(previewID)}/confirm`,
-    { confirm_removal: confirmRemoval }, { timeout: 120000 })
+    { confirm_publish: confirmPublish, confirm_removal: confirmRemoval }, { timeout: 120000 })
 }
 
 export function triggerSync(id: string) {

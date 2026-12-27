@@ -10,6 +10,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/datasource"
 	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/Tencent/WeKnora/internal/utils"
 )
 
@@ -158,6 +159,26 @@ func (s *DataSourceService) readGitSource(ctx context.Context, id string) (*type
 	return ds, nil
 }
 
+func (s *DataSourceService) unlinkGitSource(ctx context.Context, ds *types.DataSource) error {
+	if err := s.checkGitUnlink(ctx, ds); err != nil {
+		return err
+	}
+	store, ok := s.dsRepo.(interfaces.GitUnlinkRepository)
+	if !ok {
+		return datasource.ErrInvalidConfig
+	}
+	if s.gitCache == nil {
+		return store.DeleteGitSource(ctx, ds, func() error { return nil })
+	}
+	var cfg types.DataSourceConfig
+	if json.Unmarshal(ds.Config, &cfg) != nil {
+		return datasource.ErrInvalidConfig
+	}
+	return s.gitCache.Unlink(ctx, ds.TenantID, ds.ID, &cfg, func(ctx context.Context, cleanup func() error) error {
+		return store.DeleteGitSource(ctx, ds, cleanup)
+	})
+}
+
 func (s *DataSourceService) checkGitUnlink(ctx context.Context, ds *types.DataSource) error {
 	docs, err := s.knowledgeService.ListKnowledgeByKnowledgeBaseID(types.WithExecutionTenant(ctx, ds.TenantID), ds.KnowledgeBaseID)
 	if err != nil {
@@ -188,9 +209,10 @@ func (s *DataSourceService) ValidateGitCredentials(ctx context.Context, kbID str
 }
 
 type GitSnapshotCache interface {
+	ReadConfirmed(context.Context, uint64, string, func(context.Context) (*types.DataSourceConfig, error), string, map[string]string, int64) (map[string][]byte, error)
 	ReadManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64) (gitrepo.ManifestResult, error)
 	WithManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64, use func(context.Context, gitrepo.ManifestResult) error) error
-	Unlink(ctx context.Context, tenant uint64, source string, cfg *types.DataSourceConfig, remove func(context.Context) error) error
+	Unlink(ctx context.Context, tenant uint64, source string, cfg *types.DataSourceConfig, remove func(context.Context, func() error) error) error
 	WithSnapshot(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), use func(ctx context.Context, dir, sha string) error) error
 }
 

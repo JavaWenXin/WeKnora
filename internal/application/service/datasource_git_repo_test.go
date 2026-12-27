@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -219,8 +220,13 @@ func (d gitDocuments) ListKnowledgeByKnowledgeBaseID(context.Context, string) ([
 }
 
 func TestGitRepoDeleteSnapshot(t *testing.T) {
-	s, f, _, ctx := gitFixture(t)
+	s, f, ctx := memberPreviewFixture(t)
+	audit := &captureKBActivityAudit{}
+	s.audit = audit
 	s.knowledgeService = gitDocuments{}
+	sql, loadErr := gitTestMigrations(t)
+	require.NoError(t, loadErr)
+	require.NoError(t, f.db.Exec(string(sql)).Error)
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	require.NoError(t, os.Chmod(root, 0700))
@@ -235,19 +241,48 @@ func TestGitRepoDeleteSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.Remove(pack))
 	require.NoError(t, os.WriteFile(pack, []byte("snapshot"), 0600))
+	require.NoError(t, f.db.Exec(`INSERT INTO git_publications(tenant_id,knowledge_base_id,data_source_id,external_id,repo_url,branch,path,intent_id,task_id,intent_sha,intent_blob,intent_hash,binding_version) VALUES(1,?,?,?,'https://git.example.org/team/demo','main','a.md','intent','task','sha','blob','hash',0)`, f.ds.KnowledgeBaseID, f.ds.ID, strings.Repeat("a", 64)).Error)
+	require.ErrorIs(t, s.DeleteDataSource(ctx, f.ds.ID), types.ErrGitSourceOccupied)
+	data, err := os.ReadFile(pack)
+	require.NoError(t, err)
+	require.Equal(t, "snapshot", string(data))
+	require.NoError(t, f.db.Exec(`DELETE FROM git_publications WHERE intent_id='intent'`).Error)
+	if os.Geteuid() != 0 {
+		require.NoError(t, os.Chmod(root, 0500))
+		err = s.DeleteDataSource(ctx, f.ds.ID)
+		require.NoError(t, os.Chmod(root, 0700))
+		require.ErrorIs(t, err, os.ErrPermission)
+		_, err = s.GetDataSource(ctx, f.ds.ID)
+		require.NoError(t, err)
+		require.FileExists(t, pack)
+		log, err := f.syncLogRepo.FindByID(ctx, f.pendingLog.ID)
+		require.NoError(t, err)
+		require.Equal(t, "pending", log.Status)
+	}
+	require.Nil(t, audit.entry)
 	require.NoError(t, s.DeleteDataSource(ctx, f.ds.ID))
+	require.NotNil(t, audit.entry)
+	require.Equal(t, types.AuditActionDataSourceDeleted, audit.entry.Action)
+	for _, id := range []string{f.pendingLog.ID, f.runningLog.ID} {
+		log, err := f.syncLogRepo.FindByID(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, types.SyncLogStatusCanceled, log.Status)
+	}
 	require.NoFileExists(t, pack)
 	_, err = s.GetDataSource(ctx, f.ds.ID)
 	require.Error(t, err)
 }
 
 func TestGitRepoDelete(t *testing.T) {
-	s, f, _, ctx := gitFixture(t)
+	s, f, ctx := memberPreviewFixture(t)
 	s.knowledgeService = gitDocuments{docs: []*types.Knowledge{{Metadata: types.JSON(`{"datasource_id":"ds-sqlite-delete","external_id":"file"}`)}}}
 	require.Error(t, s.DeleteDataSource(ctx, f.ds.ID))
 	_, err := s.GetDataSource(ctx, f.ds.ID)
 	require.NoError(t, err)
 	s.knowledgeService = gitDocuments{}
+	sql, loadErr := gitTestMigrations(t)
+	require.NoError(t, loadErr)
+	require.NoError(t, f.db.Exec(string(sql)).Error)
 	require.NoError(t, s.DeleteDataSource(ctx, f.ds.ID))
 }
 

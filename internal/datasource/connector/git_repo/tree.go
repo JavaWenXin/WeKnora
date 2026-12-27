@@ -3,6 +3,7 @@ package git_repo
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"encoding/hex"
 	"errors"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/utils"
 	"github.com/go-git/go-git/v5/plumbing"
 )
@@ -117,8 +119,8 @@ func ValidPreviewPath(name string) bool {
 }
 
 type Entry struct {
-	Path, BlobID, Reason string
-	Size                 int64
+	Path, BlobID, Reason, FileHash string
+	Size                           int64
 }
 
 type UnmatchedRules struct{ Include, Exclude []string }
@@ -153,6 +155,10 @@ func (m objectMap) ManifestWithUnmatched(ctx context.Context, head plumbing.Hash
 			e.BlobID = id.String()
 			e.Size = int64(len(data))
 			e.Reason = skipReason(name, mode, data, limit)
+			if e.Reason == "" {
+				sum := md5.Sum(data)
+				e.FileHash = hex.EncodeToString(sum[:])
+			}
 		}
 		entries = append(entries, e)
 		return nil
@@ -179,6 +185,8 @@ func skipReason(name, mode string, data []byte, limit int64) string {
 		return "binary"
 	case !utf8.Valid(data):
 		return "invalid_utf8"
+	case len(bytes.TrimSpace(data)) == 0:
+		return "empty"
 	}
 	if isLFSPointer(data) {
 		return "lfs_pointer"
@@ -224,4 +232,37 @@ func isLFSPointer(data []byte) bool {
 	}
 	_, err := strconv.ParseUint(string(bytes.TrimRight(size, "\r\n")), 10, 63)
 	return err == nil
+}
+
+func (m objectMap) readSelected(ctx context.Context, head plumbing.Hash, selected map[string]string, limit int64) (map[string][]byte, error) {
+	limit = min(limit, utils.GetMaxFileSize(), m.maxExpanded)
+	files := make(map[string][]byte, len(selected))
+	used := make(map[plumbing.Hash]bool)
+	err := m.walk(ctx, head, m.maxExpanded, func(name, mode string, id plumbing.Hash) error {
+		blob, ok := selected[name]
+		if !ok {
+			return nil
+		}
+		if (mode != "100644" && mode != "100755") || blob != id.String() {
+			return datasource.ErrGitPreviewRequired
+		}
+		data := m.objects[id].data
+		if skipReason(name, mode, data, limit) != "" {
+			return datasource.ErrGitPreviewRequired
+		}
+		// 同一 blob 可对应多个路径，只有重复引用需要复制正文。
+		if used[id] {
+			data = bytes.Clone(data)
+		}
+		used[id] = true
+		files[name] = data[:len(data):len(data)]
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(files) != len(selected) {
+		return nil, datasource.ErrGitPreviewRequired
+	}
+	return files, nil
 }

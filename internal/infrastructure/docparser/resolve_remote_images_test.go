@@ -1,9 +1,11 @@
 package docparser
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -305,5 +307,20 @@ func TestExtFromURLPath(t *testing.T) {
 				t.Errorf("extFromURLPath(%q) = %q, want %q", tt.url, got, tt.expect)
 			}
 		})
+	}
+}
+
+func TestGitRemoteImageLogs(t *testing.T) {
+	var logs bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(old)
+	markdown := "![image](https://127.0.0.1/%ZZ?token=synthetic-private)"
+	got, images, err := NewImageResolver().ResolveRemoteImages(t.Context(), markdown, &mockFileService{}, 1)
+	if err != nil || len(images) > 0 || got != markdown || !strings.Contains(logs.String(), "skipped") {
+		t.Fatal("expected invalid remote image to be skipped")
+	}
+	if strings.Contains(logs.String(), "synthetic-private") {
+		t.Fatal("remote image URL logged")
 	}
 }

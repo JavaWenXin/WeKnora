@@ -45,7 +45,7 @@ func cleanupUnboundInlineImages(
 		}
 		deleted[image.ServingURL] = struct{}{}
 		if err := fileSvc.DeleteFile(cleanupCtx, image.ServingURL); err != nil {
-			logger.Warnf(ctx, "Failed to clean up unbound inline image %s: %v", image.ServingURL, err)
+			logger.Warnf(ctx, "Failed to clean up unbound inline image: %T", err)
 		}
 	}
 }
@@ -120,8 +120,7 @@ func (s *knowledgeService) UpdateImageInfo(
 			continue
 		}
 		if cImageInfo[0].OriginalURL != image.OriginalURL {
-			logger.Warnf(ctx, "Skipping chunk ID: %s, image URL mismatch: %s != %s",
-				child.ID, cImageInfo[0].OriginalURL, image.OriginalURL)
+			logger.Warnf(ctx, "Skipping chunk ID: %s, image URL mismatch", child.ID)
 			continue
 		}
 
@@ -172,7 +171,7 @@ func (s *knowledgeService) UpdateImageInfo(
 			IsEnabled: true,
 		}
 		addChunk = append(addChunk, captionChunk)
-		logger.Infof(ctx, "Created new caption chunk ID: %s for image URL: %s", captionChunk.ID, image.OriginalURL)
+		logger.Infof(ctx, "Created new caption chunk ID: %s", captionChunk.ID)
 	}
 
 	// Create a new OCR chunk if it doesn't exist and we have OCR data
@@ -189,7 +188,7 @@ func (s *knowledgeService) UpdateImageInfo(
 			IsEnabled:       true,
 		}
 		addChunk = append(addChunk, ocrChunk)
-		logger.Infof(ctx, "Created new OCR chunk ID: %s for image URL: %s", ocrChunk.ID, image.OriginalURL)
+		logger.Infof(ctx, "Created new OCR chunk ID: %s", ocrChunk.ID)
 	}
 	logger.Infof(ctx, "Updated %d chunks out of %d total chunks", len(updateChunk), len(chunkChildren)+1)
 
@@ -320,7 +319,7 @@ func buildImageTasks(ctx context.Context, knowledge *types.Knowledge, kb *types.
 		// ChunkID was populated by processChunks with the real DB UUID.
 		chunkID := imageChunkOwner(img.ServingURL, chunks)
 		if chunkID == "" {
-			logger.Warnf(ctx, "Image has no owning text chunk: knowledge=%s image=%s", knowledge.ID, img.ServingURL)
+			logger.Warnf(ctx, "Image has no owning text chunk: knowledge=%s image=%d", knowledge.ID, idx)
 		}
 		imageSourceType := metadata["image_source_type"]
 		if source := imageSourceTypes[img.OriginalRef]; source != "" {

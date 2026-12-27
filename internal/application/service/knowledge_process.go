@@ -435,6 +435,9 @@ func (s *knowledgeService) processChunks(ctx context.Context,
 
 	// 打印每个Chunk的详细信息
 	for idx, chunkData := range chunks {
+		if knowledge.Channel == types.ConnectorTypeGitRepo {
+			continue
+		}
 		contentPreview := chunkData.Content
 		contentPreview = cutLogPreview(contentPreview, 200)
 		logger.Infof(ctx, "[DocReader] Chunk #%d (seq=%d): 内容长度=%d, 图片数=%d, 范围=[%d-%d]",
@@ -1997,7 +2000,7 @@ func (s *knowledgeService) ProcessDocument(ctx context.Context, t *asynq.Task) e
 		updatedContent, remoteImages, remoteErr := s.imageResolver.ResolveRemoteImages(
 			ctx, convertResult.MarkdownContent, imageFileSvc, tenantID)
 		if remoteErr != nil {
-			logger.Warnf(ctx, "Remote image resolution partially failed: %v", remoteErr)
+			logger.Warnf(ctx, "Remote image resolution partially failed: knowledge=%s error_type=%T", knowledge.ID, remoteErr)
 		}
 		if len(remoteImages) > 0 {
 			logger.Infof(ctx, "Resolved %d remote images for knowledge %s", len(remoteImages), knowledge.ID)

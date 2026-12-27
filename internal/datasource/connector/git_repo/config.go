@@ -33,7 +33,7 @@ func parseTarget(cfg *types.DataSourceConfig) (target, error) {
 		}
 	}
 	branch, _ := cfg.Settings["branch"].(string)
-	if branch == "HEAD" || strings.HasPrefix(branch, "refs/") || plumbing.NewBranchReferenceName(branch).Validate() != nil {
+	if !validBranch(branch) {
 		return target{}, errors.New("invalid git branch")
 	}
 	raw, _ := cfg.Settings["repo_url"].(string)
@@ -44,15 +44,26 @@ func parseTarget(cfg *types.DataSourceConfig) (target, error) {
 	return target{provider: provider, repoURL: raw, branch: branch}, nil
 }
 
+func validBranch(branch string) bool {
+	return branch != "HEAD" && !strings.HasPrefix(branch, "refs/") && plumbing.NewBranchReferenceName(branch).Validate() == nil
+}
+
 func validateRepoURL(raw, token string) error {
+	if _, err := parseRepoURL(raw, token); err != nil {
+		return err
+	}
+	return datasource.ValidateConnectorBaseURL(raw)
+}
+
+func parseRepoURL(raw, token string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		strings.ContainsAny(raw, "?#") || strings.ContainsAny(u.Path, "?#") || strings.Trim(u.Path, "/") == "" {
-		return errors.New("invalid HTTPS git repository URL")
+		return nil, errors.New("invalid HTTPS git repository URL")
 	}
 	// go-git reconstructs the endpoint using the decoded path.
 	if strings.Contains(u.Path, "%") || token != "" && (strings.Contains(u.EscapedPath(), token) || strings.Contains(u.Path, token)) {
-		return errors.New("invalid git repository path")
+		return nil, errors.New("invalid git repository path")
 	}
-	return datasource.ValidateConnectorBaseURL(raw)
+	return u, nil
 }

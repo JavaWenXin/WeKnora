@@ -39,7 +39,13 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 	customFileName string, tagIDs []string, channel string,
 	processOverrides *types.KnowledgeProcessOverrides,
 	replacement *knowledgeReplacement,
-) (*types.Knowledge, error) {
+) (created *types.Knowledge, err error) {
+	persistenceStarted := false
+	defer func() {
+		if err != nil && !persistenceStarted {
+			err = fileCreationRejection(channel, err)
+		}
+	}()
 	logger.Info(ctx, "Start creating knowledge from file")
 
 	// Use custom filename if provided, otherwise use original filename. Folder
@@ -125,6 +131,9 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 		return nil, err
 	}
 	if exists {
+		if channel == types.ConnectorTypeGitRepo {
+			return existingKnowledge, types.NewDuplicateFileError(existingKnowledge)
+		}
 		logger.Infof(ctx, "File already exists: %s", fileName)
 		// Update creation time for existing knowledge
 		if err := s.repo.UpdateKnowledgeColumn(ctx, existingKnowledge.ID, "created_at", time.Now()); err != nil {
@@ -212,6 +221,7 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 	// Save the file to storage (use KB-level storage engine if configured)
 	logger.Infof(ctx, "Saving file, knowledge ID: %s", knowledge.ID)
 	fileSvc := s.resolveFileService(ctx, kb)
+	persistenceStarted = true
 	filePath, err := fileSvc.SaveFile(ctx, file, knowledge.TenantID, knowledge.ID)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to save file, knowledge ID: %s, error: %v", knowledge.ID, err)
@@ -1189,6 +1199,7 @@ func (s *knowledgeService) marshalDocumentTask(
 		return nil, err
 	}
 	p.Attempt = attempt
+	knowledge.CreationAttempt = attempt
 	return json.Marshal(p)
 }
 
@@ -1262,7 +1273,7 @@ func (s *knowledgeService) markKnowledgeEnqueueFailed(ctx context.Context, knowl
 
 func usesSourceIdentityDuplicateCheck(channel string) bool {
 	switch channel {
-	case types.ConnectorTypeGitLab, types.ChannelConfluence, types.ChannelSeafile,
+	case types.ConnectorTypeGitRepo, types.ConnectorTypeGitLab, types.ChannelConfluence, types.ChannelSeafile,
 		types.ChannelNextcloud, types.ChannelWecomDrive:
 		return true
 	default:
@@ -1365,17 +1376,17 @@ func (s *knowledgeService) bindStoredImages(
 		}
 		resource, err := s.resourceCatalog.Resolve(ctx, ref)
 		if err != nil || resource == nil {
-			logger.Warnf(ctx, "Skip binding unknown stored image %s to knowledge %s: %v", ref, knowledge.ID, err)
+			logger.Warnf(ctx, "Skip binding unknown stored image to knowledge %s: %T", knowledge.ID, err)
 			continue
 		}
 		if resource.TenantID != knowledge.TenantID {
-			logger.Warnf(ctx, "Skip binding cross-workspace stored image %s to knowledge %s", ref, knowledge.ID)
+			logger.Warnf(ctx, "Skip binding cross-workspace stored image to knowledge %s", knowledge.ID)
 			continue
 		}
 		if err := s.resourceCatalog.Bind(
 			ctx, ref, types.ResourceOwnerKnowledge, knowledge.ID, types.ResourceRelationExtractedImage,
 		); err != nil {
-			logger.Warnf(ctx, "Failed to bind stored image %s to knowledge %s: %v", ref, knowledge.ID, err)
+			logger.Warnf(ctx, "Failed to bind stored image to knowledge %s: %T", knowledge.ID, err)
 			continue
 		}
 		bound++

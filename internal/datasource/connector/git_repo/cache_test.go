@@ -18,8 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,7 +77,11 @@ func encodeSample(mode, name, body string, delta bool, variant string) (string, 
 	} else if variant != "missing-blob" {
 		add(plumbing.BlobObject, body)
 	}
-	tree := add(plumbing.TreeObject, mode+" "+name+"\x00"+string(blob[:]))
+	entries := mode + " " + name + "\x00" + string(blob[:])
+	if variant == "batch" {
+		entries += "100644 second.markdown\x00" + string(blob[:])
+	}
+	tree := add(plumbing.TreeObject, entries)
 	head := add(plumbing.CommitObject, "tree "+tree.String()+"\nauthor A <a@example.invalid> 1 +0000\ncommitter A <a@example.invalid> 1 +0000\n\ntest\n")
 	switch variant {
 	case "extra-blob":
@@ -91,7 +97,9 @@ func encodeSample(mode, name, body string, delta bool, variant string) (string, 
 }
 
 type sampleRemote struct {
-	head        string
+	postStatus  int
+	rejection   string
+	head, want  string
 	pack        []byte
 	posts, gets atomic.Int32
 	stall       atomic.Bool
@@ -114,10 +122,23 @@ func fixture(t *testing.T) (*SnapshotCache, *types.DataSourceConfig, *sampleRemo
 		}
 		remote.posts.Add(1)
 		data, _ := io.ReadAll(r.Body)
-		if !bytes.Contains(data, []byte("deepen 1")) || !bytes.Contains(data, []byte("want "+remote.head)) {
-			t.Error("expected depth one at advertised commit")
+		want := remote.want
+		if want == "" {
+			want = remote.head
 		}
-		fmt.Fprintf(w, "0035shallow %s\n00000008NAK\n", remote.head)
+		if !bytes.Contains(data, []byte("deepen 1")) || !bytes.Contains(data, []byte("want "+want)) {
+			t.Error("unexpected shallow request")
+		}
+		if remote.postStatus != 0 {
+			http.Error(w, "secret", remote.postStatus)
+			return
+		}
+		if remote.rejection != "" {
+			line := "ERR " + remote.rejection + "\n"
+			fmt.Fprintf(w, "%04x%s", len(line)+4, line)
+			return
+		}
+		fmt.Fprintf(w, "0035shallow %s\n00000008NAK\n", want)
 		if remote.stall.Load() {
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
@@ -189,7 +210,7 @@ func TestCacheUnlink(t *testing.T) {
 		require.NoError(t, c.WithSnapshot(ctx, 1, id, fixedConfig(cfg), use))
 	}
 	calls := 0
-	unlink := func(context.Context) error { calls++; return nil }
+	unlink := func(_ context.Context, cleanup func() error) error { calls++; return cleanup() }
 	require.NoError(t, c.WithSnapshot(ctx, 1, "ds", fixedConfig(cfg), func(ctx context.Context, dir, sha string) error {
 		wait, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
 		defer cancel()
@@ -222,12 +243,13 @@ func TestCacheUnlinkAfterInterruption(t *testing.T) {
 	require.NoError(t, os.Mkdir(unrelated, 0700))
 	c.opts.MaxBytes = 1
 	called := false
-	require.NoError(t, c.Unlink(t.Context(), 1, "ds", cfg, func(context.Context) error {
+	require.NoError(t, c.Unlink(t.Context(), 1, "ds", cfg, func(_ context.Context, cleanup func() error) error {
 		called = true
 		require.NoDirExists(t, work)
-		require.NoFileExists(t, target)
-		return nil
+		require.FileExists(t, target)
+		return cleanup()
 	}))
+	require.NoFileExists(t, target)
 	require.True(t, called)
 	require.DirExists(t, unrelated)
 	data, err := os.ReadFile(other)
@@ -636,4 +658,156 @@ func TestCacheManifest(t *testing.T) {
 	m, err = read()
 	require.Error(t, err)
 	require.Empty(t, m)
+}
+
+func TestReadConfirmed(t *testing.T) {
+	c, cfg, r := fixture(t)
+	r.want, r.pack = encodeSample("100755", "first.md", "old", false, "batch")
+	blob := plumbing.ComputeHash(plumbing.BlobObject, []byte("old")).String()
+	selected := map[string]string{"second.markdown": blob, "first.md": blob}
+	read := func() (map[string][]byte, error) {
+		return c.ReadConfirmed(t.Context(), 1, "s", fixedConfig(cfg), r.want, selected, 3)
+	}
+	for range 2 {
+		files, err := read()
+		require.NoError(t, err)
+		require.Equal(t, map[string][]byte{"first.md": []byte("old"), "second.markdown": []byte("old")}, files)
+		files["first.md"][0] = 'x'
+		require.Equal(t, "old", string(files["second.markdown"]))
+		require.NoError(t, c.Cleanup(t.Context()))
+	}
+	selected["first.md"] = strings.Repeat("a", 40)
+	files, err := read()
+	require.ErrorIs(t, err, datasource.ErrGitPreviewRequired)
+	require.Nil(t, files)
+	require.EqualValues(t, 1, r.posts.Load())
+	require.EqualValues(t, 3, r.gets.Load())
+}
+
+func TestReadConfirmedWrongCommit(t *testing.T) {
+	c, cfg, r := fixture(t)
+	r.want = strings.Repeat("a", 40)
+	r.head, r.pack = samplePack("100644", "first.md", "new")
+	files, err := c.ReadConfirmed(t.Context(), 1, "s", fixedConfig(cfg), r.want, map[string]string{"first.md": plumbing.ComputeHash(plumbing.BlobObject, []byte("new")).String()}, 10)
+	require.ErrorIs(t, err, datasource.ErrGitPreviewRequired)
+	require.Nil(t, files)
+	require.EqualValues(t, 1, r.posts.Load())
+}
+
+func TestReadConfirmedRejectsInvalidContent(t *testing.T) {
+	for _, tc := range []struct{ mode, name, body string }{
+		{"100644", "a.md", ""},
+		{"100644", "a.md", " \n\t"},
+		{"120000", "link.md", "a.md"},
+		{"100644", "a.txt", "test"},
+		{"100644", "a.md", "\x00"},
+		{"100644", "a.md", "\xff"},
+		{"100644", "a.md", "large"},
+	} {
+		t.Run(tc.mode+tc.name, func(t *testing.T) {
+			c, cfg, r := fixture(t)
+			r.head, r.pack = samplePack(tc.mode, tc.name, tc.body)
+			blob := plumbing.ComputeHash(plumbing.BlobObject, []byte(tc.body)).String()
+			files, err := c.ReadConfirmed(t.Context(), 1, "s", fixedConfig(cfg), r.head, map[string]string{tc.name: blob}, 4)
+			require.Error(t, err)
+			require.Nil(t, files)
+		})
+	}
+}
+
+func TestReadConfirmedBranchMissing(t *testing.T) {
+	c, cfg, r := fixture(t)
+	cfg.Settings["branch"] = "deleted"
+	files, err := c.ReadConfirmed(t.Context(), 1, "s", fixedConfig(cfg), r.head, map[string]string{"a.md": r.head}, 10)
+	require.ErrorIs(t, err, datasource.ErrGitPreviewRequired)
+	require.Nil(t, files)
+	require.Zero(t, r.posts.Load())
+}
+
+func TestReadConfirmedReplacesWrongCache(t *testing.T) {
+	c, cfg, r := fixture(t)
+	r.want, r.pack = samplePack("100644", "a.md", "old")
+	key, err := snapshotKey(1, "s", cfg.Settings["repo_url"].(string), "main")
+	require.NoError(t, err)
+	_, wrong := samplePack("100644", "a.md", "new")
+	require.NoError(t, os.WriteFile(filepath.Join(c.opts.Root, key.name()), wrong, 0600))
+	selected := map[string]string{"a.md": plumbing.ComputeHash(plumbing.BlobObject, []byte("old")).String()}
+	files, err := c.ReadConfirmed(t.Context(), 1, "s", fixedConfig(cfg), r.want, selected, 10)
+	require.NoError(t, err)
+	require.Equal(t, "old", string(files["a.md"]))
+	require.EqualValues(t, 1, r.posts.Load())
+	cfg.Settings["snapshot_authorized"] = false
+	files, err = c.ReadConfirmed(t.Context(), 1, "s", fixedConfig(cfg), r.want, selected, 10)
+	require.Error(t, err)
+	require.Nil(t, files)
+	require.EqualValues(t, 1, r.gets.Load())
+}
+
+func TestReadConfirmedUploadFailure(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	for _, tc := range []struct {
+		name      string
+		status    int
+		rejection string
+		limit     int64
+		want      error
+	}{
+		{"missing", 0, "upload-pack: not our ref " + sha, 0, datasource.ErrGitPreviewRequired},
+		{"other", 0, "secret", 0, nil},
+		{"temporary", 503, "", 0, nil},
+		{"authentication", 401, "", 0, transport.ErrAuthenticationRequired},
+		{"authorization", 403, "", 0, transport.ErrAuthorizationFailed},
+		{"quota", 0, "", 300, errQuota},
+		{"header quota", 0, "", 180, errQuota},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, cfg, r := fixture(t)
+			r.want, r.postStatus, r.rejection = sha, tc.status, tc.rejection
+			if tc.limit > 0 {
+				c.opts.MaxTransfer = tc.limit
+			}
+			files, err := c.ReadConfirmed(t.Context(), 1, "s", fixedConfig(cfg), sha, map[string]string{"a.md": sha}, 10)
+			require.EqualValues(t, 1, r.posts.Load())
+			require.Nil(t, files)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "secret")
+			if tc.want != datasource.ErrGitPreviewRequired {
+				require.NotErrorIs(t, err, datasource.ErrGitPreviewRequired)
+			}
+			if tc.want != nil {
+				require.ErrorIs(t, err, tc.want)
+			} else {
+				require.EqualError(t, err, "git transport failed")
+			}
+		})
+	}
+}
+
+func TestCacheUnlinkRejected(t *testing.T) {
+	c, cfg, remote := fixture(t)
+	target := filepath.Join(c.opts.Root, cacheKey{1, "ds", cfg.Settings["repo_url"].(string), "main"}.name())
+	require.NoError(t, os.WriteFile(target, remote.pack, 0600))
+	require.ErrorIs(t, c.Unlink(t.Context(), 1, "ds", cfg, func(context.Context, func() error) error { return types.ErrGitSourceOccupied }), types.ErrGitSourceOccupied)
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, remote.pack, data)
+}
+
+func TestCacheUnlinkCleanupFailure(t *testing.T) {
+	c, cfg, remote := fixture(t)
+	target := filepath.Join(c.opts.Root, cacheKey{1, "ds", cfg.Settings["repo_url"].(string), "main"}.name())
+	require.NoError(t, os.WriteFile(target, remote.pack, 0600))
+	committed := false
+	err := c.Unlink(t.Context(), 1, "ds", cfg, func(_ context.Context, cleanup func() error) error {
+		require.NoError(t, os.Rename(target, target+".original"))
+		require.NoError(t, os.Mkdir(target, 0700))
+		require.NoError(t, os.WriteFile(filepath.Join(target, "keep"), remote.pack, 0600))
+		if err := cleanup(); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	require.Error(t, err)
+	require.False(t, committed)
 }

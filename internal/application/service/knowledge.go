@@ -870,6 +870,20 @@ func (s *knowledgeService) UpdateKnowledge(ctx context.Context, knowledge *types
 		}
 		record.Title = knowledge.Title
 	}
+	if record.Channel == types.ConnectorTypeGitRepo && (knowledge.DescriptionSpecified || knowledge.Description != "") && record.Description != knowledge.Description {
+		var metadata map[string]json.RawMessage
+		if err := json.Unmarshal(record.Metadata, &metadata); err != nil {
+			return err
+		}
+		if metadata == nil {
+			return errors.New("missing Git document metadata")
+		}
+		metadata[types.GitManualDescriptionKey] = json.RawMessage(`"true"`)
+		record.Metadata, err = json.Marshal(metadata)
+		if err != nil {
+			return err
+		}
+	}
 	if knowledge.DescriptionSpecified {
 		record.Description = knowledge.Description
 		if record.Description != "" {

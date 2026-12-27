@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/utils"
 	"github.com/go-git/go-git/v5/plumbing"
@@ -70,7 +71,7 @@ func (c *SnapshotCache) WithSnapshot(ctx context.Context, tenant uint64, source 
 	if use == nil {
 		return errors.New("missing git snapshot callback")
 	}
-	return c.withPack(ctx, tenant, source, load, func(ctx context.Context, s snapshot, objects *objectMap, dir string) error {
+	return c.withPack(ctx, tenant, source, load, plumbing.ZeroHash, func(ctx context.Context, s snapshot, objects *objectMap, dir string) error {
 		if err := os.Mkdir(dir, 0700); err != nil {
 			return err
 		}
@@ -98,7 +99,7 @@ func (c *SnapshotCache) WithManifest(ctx context.Context, tenant uint64, source 
 		return errors.New("missing git manifest callback")
 	}
 	var result ManifestResult
-	return c.withPack(ctx, tenant, source, load, func(ctx context.Context, s snapshot, objects *objectMap, _ string) error {
+	return c.withPack(ctx, tenant, source, load, plumbing.ZeroHash, func(ctx context.Context, s snapshot, objects *objectMap, _ string) error {
 		entries, missing, err := objects.ManifestWithUnmatched(ctx, s.head, rules, limit)
 		if err != nil {
 			return err
@@ -108,9 +109,42 @@ func (c *SnapshotCache) WithManifest(ctx context.Context, tenant uint64, source 
 	}, func(ctx context.Context, _, _ string) error { return use(ctx, result) })
 }
 
+func (c *SnapshotCache) ReadConfirmed(ctx context.Context, tenant uint64, source string,
+	load func(context.Context) (*types.DataSourceConfig, error), sha string, selected map[string]string, limit int64,
+) (map[string][]byte, error) {
+	if !validObjectID(sha) || limit <= 0 || len(selected) == 0 {
+		return nil, datasource.ErrGitPreviewRequired
+	}
+	if len(selected) > c.opts.MaxEntries {
+		return nil, errQuota
+	}
+	for name, blob := range selected {
+		if !ValidPreviewPath(name) || !validObjectID(blob) {
+			return nil, datasource.ErrGitPreviewRequired
+		}
+	}
+	var files map[string][]byte
+	err := c.withPack(ctx, tenant, source, load, plumbing.NewHash(sha), func(ctx context.Context, s snapshot, objects *objectMap, _ string) error {
+		var err error
+		files, err = objects.readSelected(ctx, s.head, selected, limit)
+		return err
+	}, nil)
+	if errors.Is(err, errPack) {
+		return nil, datasource.ErrGitPreviewRequired
+	}
+	if err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+func validObjectID(id string) bool {
+	return plumbing.IsHash(id) && !plumbing.NewHash(id).IsZero() && id == strings.ToLower(id)
+}
+
 type inspectPack func(context.Context, snapshot, *objectMap, string) error
 
-func (c *SnapshotCache) withPack(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), inspect inspectPack, use func(context.Context, string, string) error) error {
+func (c *SnapshotCache) withPack(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), confirmed plumbing.Hash, inspect inspectPack, use func(context.Context, string, string) error) error {
 	if tenant == 0 || strings.TrimSpace(source) == "" || load == nil {
 		return errors.New("missing git snapshot identity or loader")
 	}
@@ -151,17 +185,23 @@ func (c *SnapshotCache) withPack(ctx context.Context, tenant uint64, source stri
 		return err
 	}
 	defer session.Close()
-	transferCtx := context.WithValue(ctx, transferKey{}, &transferBudget{c.opts.MaxTransfer})
+	transferCtx := context.WithValue(ctx, transferKey{}, &transferBudget{remaining: c.opts.MaxTransfer})
 	refs, err := session.AdvertisedReferencesContext(transferCtx)
 	if err != nil {
 		return snapshotError(ctx, err)
 	}
 	head := refs.References[plumbing.NewBranchReferenceName(t.branch).String()]
 	if head.IsZero() || !refs.Capabilities.Supports(capability.Shallow) {
+		if !confirmed.IsZero() {
+			return datasource.ErrGitPreviewRequired
+		}
 		return errors.New("git branch or shallow fetch unavailable")
 	}
+	if !confirmed.IsZero() {
+		head = confirmed
+	}
 	s := snapshot{free, c, session, head}
-	return s.withSnapshot(transferCtx, key, inspect, use)
+	return s.withSnapshot(transferCtx, key, inspect, use, !confirmed.IsZero())
 }
 
 func snapshotKey(tenant uint64, source, repo, branch string) (cacheKey, error) {
@@ -175,7 +215,7 @@ func snapshotKey(tenant uint64, source, repo, branch string) (cacheKey, error) {
 }
 
 // Keep the lock through soft deletion so queued readers recheck a revoked binding.
-func (c *SnapshotCache) Unlink(ctx context.Context, tenant uint64, source string, cfg *types.DataSourceConfig, remove func(context.Context) error) error {
+func (c *SnapshotCache) Unlink(ctx context.Context, tenant uint64, source string, cfg *types.DataSourceConfig, remove func(context.Context, func() error) error) error {
 	if cfg == nil || remove == nil {
 		return errors.New("missing git unlink configuration or callback")
 	}
@@ -200,15 +240,16 @@ func (c *SnapshotCache) Unlink(ctx context.Context, tenant uint64, source string
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err == nil {
-		if !info.Mode().IsRegular() {
-			return errors.New("invalid git snapshot file")
-		}
-		if err := os.Remove(path); err != nil {
-			return err
-		}
+	if err == nil && !info.Mode().IsRegular() {
+		return errors.New("invalid git snapshot file")
 	}
-	return remove(ctx)
+	// 持有缓存锁直到仓储完成事务。权限和占用检查通过后、提交前才删除快照。
+	return remove(ctx, func() error {
+		if info == nil {
+			return nil
+		}
+		return os.Remove(path)
+	})
 }
 
 func checkRoot(root string) error {
@@ -330,7 +371,7 @@ func (s snapshot) readCachedPack(path string) ([]byte, error) {
 	return data, nil
 }
 
-func (s snapshot) withSnapshot(ctx context.Context, key cacheKey, inspect inspectPack, use func(context.Context, string, string) error) (result error) {
+func (s snapshot) withSnapshot(ctx context.Context, key cacheKey, inspect inspectPack, use func(context.Context, string, string) error, pinned bool) (result error) {
 	path := filepath.Join(s.opts.Root, key.name())
 	data, err := s.readCachedPack(path)
 	if err != nil && !os.IsNotExist(err) {
@@ -363,6 +404,9 @@ func (s snapshot) withSnapshot(ctx context.Context, key cacheKey, inspect inspec
 			return err
 		}
 		data, err = fetchShallow(ctx, s.session, s.head)
+		if pinned && errors.Is(err, errUnadvertisedCommit) {
+			return datasource.ErrGitPreviewRequired
+		}
 		if err != nil {
 			return err
 		}
