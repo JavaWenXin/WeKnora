@@ -173,7 +173,8 @@ async function loadTask(page: number) {
 function canRetry(row: GitTaskResult) {
   const view = details.value
   return view && ['partial', 'failed'].includes(view.status) && Number.isSafeInteger(view.generation) && view.generation > 0 &&
-    Number.isSafeInteger(row.ordinal) && row.ordinal >= 0 && row.status === 'failed' && row.retryable === true &&
+    Number.isSafeInteger(row.ordinal) && row.ordinal >= 0 && row.retryable === true &&
+    (row.status === 'failed' || (row.status === 'uncertain' && row.reason === 'completion_unverified')) &&
     !retryPage.value && !pendingConfirmation.value && !['manually_modified', 'preview_required'].includes(row.reason ?? '')
 }
 

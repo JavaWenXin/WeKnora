@@ -282,7 +282,27 @@ func (s *DataSourceService) ProcessGitPublication(ctx context.Context, t *asynq.
 				continue
 			case "submitted", "processing":
 				claim := types.GitClaim{Generation: task.Generation, TenantID: p.TenantID, KnowledgeBaseID: p.KnowledgeBaseID, DataSourceID: p.DataSourceID, IntentID: row.IntentID, KnowledgeID: row.PreviousID, ExternalID: row.ExternalID}
-				err := store.CompleteGitPath(ctx, claim, row.KnowledgeID)
+				var err error
+				if row.Status == "submitted" && row.Attempt == 0 {
+					claim.TaskID = task.ID
+					native, ok := s.knowledgeService.(interface {
+						resumeGitFile(context.Context, *types.KnowledgeBase, string) error
+					})
+					if !ok {
+						return fail("submission_failed")
+					}
+					err = native.resumeGitFile(repository.WithGitResume(granted, claim, row.Ordinal), kb, row.KnowledgeID)
+					if err == nil {
+						row.Status, row.Attempt, row.Reason = "processing", 1, ""
+						if err := store.SetGitResult(ctx, row, "submitted", task.Generation); err != nil {
+							return checkpointFailure(err)
+						}
+						waiting = true
+						continue
+					}
+				} else {
+					err = store.CompleteGitPath(ctx, claim, row.KnowledgeID)
+				}
 				if errors.Is(err, repository.ErrGitHistoryPaused) {
 					failed = true
 					continue

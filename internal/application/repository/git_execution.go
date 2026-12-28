@@ -220,10 +220,15 @@ func failGitResults(tx *gorm.DB, id string, generation int, reason string, pendi
 type gitWriteKey struct{}
 
 func WithGitWrite(ctx context.Context, c types.GitClaim, ordinal int) context.Context {
-	return context.WithValue(ctx, gitWriteKey{}, gitWrite{c, ordinal})
+	return context.WithValue(ctx, gitWriteKey{}, gitWrite{GitClaim: c, ordinal: ordinal})
+}
+
+func WithGitResume(ctx context.Context, c types.GitClaim, ordinal int) context.Context {
+	return context.WithValue(ctx, gitWriteKey{}, gitWrite{GitClaim: c, ordinal: ordinal, resume: true})
 }
 
 type gitWrite struct {
+	resume bool
 	types.GitClaim
 	ordinal int
 }

@@ -1080,3 +1080,11 @@ test('preview blocks an oversized UTF-8 rules request before submission', async 
   await nextTick()
   assert.equal(ui.button('generate').disabled, false)
 })
+
+test('offers recovery for a verified interrupted submission', async t => {
+  const ui = mount(t, { getLatestGitTask: () => ({ ...retryView(), results: [
+    { path: 'a.md', ordinal: 0, kind: 'added', status: 'uncertain', reason: 'completion_unverified', retryable: true },
+  ] }) })
+  await flush()
+  assert.match(ui.text(), /retryFile/)
+})
