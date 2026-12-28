@@ -1,0 +1,354 @@
+[
+  {
+    "qid": "Q01",
+    "category": "操作步骤",
+    "query": "青岚站水质采样领取取样瓶并登记后，下一步做什么？",
+    "keywords": [
+      "清洗探头"
+    ],
+    "expected_doc_keys": [
+      "field-01"
+    ]
+  },
+  {
+    "qid": "Q02",
+    "category": "表格",
+    "query": "青岚站水质采样夜班交接的等待上限是多少分钟？",
+    "keywords": [
+      "18"
+    ],
+    "expected_doc_keys": [
+      "field-01"
+    ]
+  },
+  {
+    "qid": "Q03",
+    "category": "相似主题",
+    "query": "青岚站水质采样紧急交接应使用哪种颜色的签条？",
+    "keywords": [
+      "蓝签"
+    ],
+    "expected_doc_keys": [
+      "field-01"
+    ]
+  },
+  {
+    "qid": "Q04",
+    "category": "跨文档定位",
+    "query": "青岚站水质采样规程提到的岩桥组要求归还浊度计时放在哪里？",
+    "keywords": [
+      "备用滤芯"
+    ],
+    "expected_doc_keys": [
+      "supply-01"
+    ]
+  },
+  {
+    "qid": "Q05",
+    "category": "操作步骤",
+    "query": "海棠站冷链交接领取保温箱并登记后，下一步做什么？",
+    "keywords": [
+      "校准温度计"
+    ],
+    "expected_doc_keys": [
+      "field-02"
+    ]
+  },
+  {
+    "qid": "Q06",
+    "category": "表格",
+    "query": "海棠站冷链交接夜班交接的等待上限是多少分钟？",
+    "keywords": [
+      "24"
+    ],
+    "expected_doc_keys": [
+      "field-02"
+    ]
+  },
+  {
+    "qid": "Q07",
+    "category": "相似主题",
+    "query": "海棠站冷链交接紧急交接应使用哪种颜色的签条？",
+    "keywords": [
+      "银签"
+    ],
+    "expected_doc_keys": [
+      "field-02"
+    ]
+  },
+  {
+    "qid": "Q08",
+    "category": "跨文档定位",
+    "query": "海棠站冷链交接规程提到的春潮组要求归还冰袋时放在哪里？",
+    "keywords": [
+      "冷藏架"
+    ],
+    "expected_doc_keys": [
+      "supply-02"
+    ]
+  },
+  {
+    "qid": "Q09",
+    "category": "操作步骤",
+    "query": "松塔站林区巡检领取巡检车并登记后，下一步做什么？",
+    "keywords": [
+      "核对路线"
+    ],
+    "expected_doc_keys": [
+      "field-03"
+    ]
+  },
+  {
+    "qid": "Q10",
+    "category": "表格",
+    "query": "松塔站林区巡检夜班交接的等待上限是多少分钟？",
+    "keywords": [
+      "35"
+    ],
+    "expected_doc_keys": [
+      "field-03"
+    ]
+  },
+  {
+    "qid": "Q11",
+    "category": "相似主题",
+    "query": "松塔站林区巡检紧急交接应使用哪种颜色的签条？",
+    "keywords": [
+      "绿签"
+    ],
+    "expected_doc_keys": [
+      "field-03"
+    ]
+  },
+  {
+    "qid": "Q12",
+    "category": "跨文档定位",
+    "query": "松塔站林区巡检规程提到的白桦组要求归还护目镜时放在哪里？",
+    "keywords": [
+      "观测塔"
+    ],
+    "expected_doc_keys": [
+      "supply-03"
+    ]
+  },
+  {
+    "qid": "Q13",
+    "category": "操作步骤",
+    "query": "星野站天文观测领取望远镜并登记后，下一步做什么？",
+    "keywords": [
+      "调整焦距"
+    ],
+    "expected_doc_keys": [
+      "field-04"
+    ]
+  },
+  {
+    "qid": "Q14",
+    "category": "表格",
+    "query": "星野站天文观测夜班交接的等待上限是多少分钟？",
+    "keywords": [
+      "42"
+    ],
+    "expected_doc_keys": [
+      "field-04"
+    ]
+  },
+  {
+    "qid": "Q15",
+    "category": "相似主题",
+    "query": "星野站天文观测紧急交接应使用哪种颜色的签条？",
+    "keywords": [
+      "紫签"
+    ],
+    "expected_doc_keys": [
+      "field-04"
+    ]
+  },
+  {
+    "qid": "Q16",
+    "category": "跨文档定位",
+    "query": "星野站天文观测规程提到的月湾组要求归还遮光罩时放在哪里？",
+    "keywords": [
+      "避光箱"
+    ],
+    "expected_doc_keys": [
+      "supply-04"
+    ]
+  },
+  {
+    "qid": "Q17",
+    "category": "操作步骤",
+    "query": "秋池站湿地普查领取记录板并登记后，下一步做什么？",
+    "keywords": [
+      "划分样区"
+    ],
+    "expected_doc_keys": [
+      "field-05"
+    ]
+  },
+  {
+    "qid": "Q18",
+    "category": "表格",
+    "query": "秋池站湿地普查夜班交接的等待上限是多少分钟？",
+    "keywords": [
+      "53"
+    ],
+    "expected_doc_keys": [
+      "field-05"
+    ]
+  },
+  {
+    "qid": "Q19",
+    "category": "相似主题",
+    "query": "秋池站湿地普查紧急交接应使用哪种颜色的签条？",
+    "keywords": [
+      "黄签"
+    ],
+    "expected_doc_keys": [
+      "field-05"
+    ]
+  },
+  {
+    "qid": "Q20",
+    "category": "跨文档定位",
+    "query": "秋池站湿地普查规程提到的芦花组要求归还望远镜时放在哪里？",
+    "keywords": [
+      "防潮袋"
+    ],
+    "expected_doc_keys": [
+      "supply-05"
+    ]
+  },
+  {
+    "qid": "Q21",
+    "category": "操作步骤",
+    "query": "云帆站港口调度领取信号灯并登记后，下一步做什么？",
+    "keywords": [
+      "确认泊位"
+    ],
+    "expected_doc_keys": [
+      "field-06"
+    ]
+  },
+  {
+    "qid": "Q22",
+    "category": "表格",
+    "query": "云帆站港口调度夜班交接的等待上限是多少分钟？",
+    "keywords": [
+      "66"
+    ],
+    "expected_doc_keys": [
+      "field-06"
+    ]
+  },
+  {
+    "qid": "Q23",
+    "category": "相似主题",
+    "query": "云帆站港口调度紧急交接应使用哪种颜色的签条？",
+    "keywords": [
+      "红签"
+    ],
+    "expected_doc_keys": [
+      "field-06"
+    ]
+  },
+  {
+    "qid": "Q24",
+    "category": "跨文档定位",
+    "query": "云帆站港口调度规程提到的灯塔组要求归还对讲机时放在哪里？",
+    "keywords": [
+      "充电座"
+    ],
+    "expected_doc_keys": [
+      "supply-06"
+    ]
+  },
+  {
+    "qid": "Q25",
+    "category": "操作步骤",
+    "query": "麦浪站种子入库领取密封罐并登记后，下一步做什么？",
+    "keywords": [
+      "测量含水率"
+    ],
+    "expected_doc_keys": [
+      "field-07"
+    ]
+  },
+  {
+    "qid": "Q26",
+    "category": "表格",
+    "query": "麦浪站种子入库夜班交接的等待上限是多少分钟？",
+    "keywords": [
+      "71"
+    ],
+    "expected_doc_keys": [
+      "field-07"
+    ]
+  },
+  {
+    "qid": "Q27",
+    "category": "相似主题",
+    "query": "麦浪站种子入库紧急交接应使用哪种颜色的签条？",
+    "keywords": [
+      "橙签"
+    ],
+    "expected_doc_keys": [
+      "field-07"
+    ]
+  },
+  {
+    "qid": "Q28",
+    "category": "跨文档定位",
+    "query": "麦浪站种子入库规程提到的谷雨组要求归还干燥剂时放在哪里？",
+    "keywords": [
+      "恒温柜"
+    ],
+    "expected_doc_keys": [
+      "supply-07"
+    ]
+  },
+  {
+    "qid": "Q29",
+    "category": "操作步骤",
+    "query": "雪峰站雪道维护领取压雪机并登记后，下一步做什么？",
+    "keywords": [
+      "检查履带"
+    ],
+    "expected_doc_keys": [
+      "field-08"
+    ]
+  },
+  {
+    "qid": "Q30",
+    "category": "表格",
+    "query": "雪峰站雪道维护夜班交接的等待上限是多少分钟？",
+    "keywords": [
+      "89"
+    ],
+    "expected_doc_keys": [
+      "field-08"
+    ]
+  },
+  {
+    "qid": "Q31",
+    "category": "相似主题",
+    "query": "雪峰站雪道维护紧急交接应使用哪种颜色的签条？",
+    "keywords": [
+      "金签"
+    ],
+    "expected_doc_keys": [
+      "field-08"
+    ]
+  },
+  {
+    "qid": "Q32",
+    "category": "跨文档定位",
+    "query": "雪峰站雪道维护规程提到的冰河组要求归还防滑链时放在哪里？",
+    "keywords": [
+      "工具箱"
+    ],
+    "expected_doc_keys": [
+      "supply-08"
+    ]
+  }
+]
