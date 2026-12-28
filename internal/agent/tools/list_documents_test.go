@@ -7,7 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func newListDocumentsFixture() *ListDocumentsTool {
@@ -162,5 +167,51 @@ func TestListDocumentsUnionOfPinnedDocumentsAndTags(t *testing.T) {
 	}
 	if res.Data["total_docs"] != int64(2) {
 		t.Fatalf("union total = %+v", res.Data)
+	}
+}
+
+type listDocumentsDBService struct {
+	interfaces.KnowledgeService
+	repo interfaces.KnowledgeRepository
+}
+
+func (s listDocumentsDBService) ListPagedKnowledgeByKnowledgeBaseID(ctx context.Context, kbID string, page *types.Pagination, filter types.KnowledgeListFilter) (*types.PageResult, error) {
+	rows, total, err := s.repo.ListPagedKnowledgeByKnowledgeBaseID(ctx, ctx.Value(types.TenantIDContextKey).(uint64), kbID, page, filter)
+	return types.NewPageResult(total, page, rows), err
+}
+
+func (s listDocumentsDBService) GetKnowledgeBatch(ctx context.Context, tenantID uint64, ids []string) ([]*types.Knowledge, error) {
+	return s.repo.GetKnowledgeBatch(ctx, tenantID, ids)
+}
+
+func TestListDocumentsExcludesDisabledGitBeforePagination(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, db.Exec(`CREATE TABLE knowledges (id TEXT, tenant_id INTEGER, knowledge_base_id TEXT, title TEXT, file_name TEXT, channel TEXT, enable_status TEXT, created_at DATETIME, deleted_at DATETIME, parse_status TEXT DEFAULT 'completed');
+ INSERT INTO knowledges (id, tenant_id, knowledge_base_id, title, channel, enable_status, created_at) VALUES
+ ('hidden', 7, 'kb', 'same.md', 'git_repo', 'disabled', '2026-03-03'),
+ ('active', 7, 'kb', 'same.md', 'git_repo', 'enabled', '2026-03-02');
+ CREATE TABLE knowledge_tag_relations (knowledge_id TEXT, tag_id TEXT);
+ INSERT INTO knowledge_tag_relations VALUES ('hidden','tag'),('active','tag')`).Error)
+	service := listDocumentsDBService{repo: repository.NewKnowledgeRepository(db)}
+	whole := &types.SearchTarget{Type: types.SearchTargetTypeKnowledgeBase, KnowledgeBaseID: "kb", TenantID: 7}
+	tagged := *whole
+	tagged.TagIDs = []string{"tag"}
+	pinned := &types.SearchTarget{Type: types.SearchTargetTypeKnowledge, KnowledgeBaseID: "kb", TenantID: 7, KnowledgeIDs: []string{"hidden", "active"}}
+	for name, targets := range map[string]types.SearchTargets{"whole": {whole}, "tag": {&tagged}, "pinned": {pinned}, "union": {pinned, &tagged}} {
+		t.Run(name, func(t *testing.T) {
+			tool := NewListDocumentsTool(service, targets)
+			res, err := tool.Execute(context.Background(), json.RawMessage(`{"knowledge_base_id":"kb","keyword":"same","page_size":1}`))
+			require.NoError(t, err)
+			require.True(t, res.Success)
+			rows := res.Data["documents"].([]map[string]interface{})
+			require.Len(t, rows, 1)
+			require.Equal(t, "active", rows[0]["knowledge_id"])
+			require.Equal(t, int64(1), res.Data["total_docs"])
+			require.NotContains(t, res.Data, "next_page")
+		})
 	}
 }

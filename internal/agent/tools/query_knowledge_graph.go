@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Tencent/WeKnora/internal/searchutil"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/Tencent/WeKnora/internal/utils"
@@ -825,7 +826,7 @@ func (t *QueryKnowledgeGraphTool) knowledgeTitles(ctx context.Context, ids []str
 		return nil, fmt.Errorf("failed to load documents: %w", err)
 	}
 	for _, k := range knowledges {
-		if k != nil {
+		if k != nil && !searchutil.IsDisabledGitKnowledge(k) {
 			titles[k.ID] = k.Title
 		}
 	}

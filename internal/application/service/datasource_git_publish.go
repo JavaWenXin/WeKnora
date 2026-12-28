@@ -109,6 +109,9 @@ func (s *DataSourceService) GetGitTask(ctx context.Context, id, preview string, 
 	if err != nil {
 		return nil, err
 	}
+	if t.PublicationVersion == types.GitDisableTaskVersion {
+		return v, nil
+	}
 	store.MarkGitRetries(ctx, ds, t, v.Results)
 	for i := range v.Results {
 		r := &v.Results[i]
@@ -119,6 +122,7 @@ func (s *DataSourceService) GetGitTask(ctx context.Context, id, preview string, 
 }
 
 type gitJob struct {
+	Disable         bool   `json:"disable,omitempty"`
 	CheckpointRetry bool   `json:"checkpoint_retry,omitempty"`
 	Generation      int    `json:"generation"`
 	ID              string `json:"task_id"`
@@ -126,7 +130,7 @@ type gitJob struct {
 }
 
 func (s *DataSourceService) dispatchGit(t *types.GitPreviewTask, check bool) {
-	_ = s.enqueueGit(gitJob{ID: t.ID, Check: check, Generation: t.Generation})
+	_ = s.enqueueGit(gitJob{ID: t.ID, Disable: t.PublicationVersion == types.GitDisableTaskVersion, Check: check, Generation: t.Generation})
 }
 
 func (s *DataSourceService) enqueueGit(job gitJob) error {
@@ -150,6 +154,9 @@ func (s *DataSourceService) ProcessGitPublication(ctx context.Context, t *asynq.
 	store, ok := s.dsRepo.(gitExecutorStore)
 	if !ok {
 		return errGitBindings
+	}
+	if job.Disable {
+		return s.processGitDisable(ctx, job)
 	}
 	from := "queued"
 	if job.Check {

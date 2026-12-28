@@ -55,7 +55,7 @@ func (s *knowledgeBaseService) processSearchResultsAtRevisions(
 	chunkIDs := make([]string, 0, len(chunks))
 	for _, chunk := range chunks {
 		knowledge := knowledgeMap[chunk.KnowledgeID]
-		if knowledge == nil || knowledge.ParseStatus == types.ParseStatusCancelled {
+		if knowledge == nil || knowledge.ParseStatus == types.ParseStatusCancelled || searchutil.IsDisabledGitKnowledge(knowledge) {
 			continue
 		}
 		candidates = append(candidates, chunk)

@@ -32,6 +32,10 @@ func (r *DataSourceRepository) RetryGitResult(ctx context.Context, scope *types.
 			return err
 		}
 		_, t, err := gitTaskHeader(tx.Where("p.id=? AND p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND p.user_id=?", scope.ID, ds.TenantID, ds.KnowledgeBaseID, ds.ID, scope.UserID))
+		if errors.Is(err, types.ErrGitPreviewInvalid) {
+			task, err = retryGitDisable(ctx, tx, ds, scope, ordinal, generation)
+			return err
+		}
 		if err != nil {
 			return err
 		}

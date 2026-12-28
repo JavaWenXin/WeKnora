@@ -131,3 +131,29 @@ func TestGetKnowledgeBatch_TracksDeletionUntilSoftDelete(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, rows)
 }
+
+func TestSearchKnowledgeInScopesExcludesDisabledGitBeforePagination(t *testing.T) {
+	db := setupKnowledgeTestDB(t)
+	require.NoError(t, db.Exec(`CREATE TABLE knowledge_bases (id TEXT, tenant_id INTEGER, name TEXT, type TEXT);
+ INSERT INTO knowledge_bases VALUES ('kb', 1, 'docs', 'document');
+ INSERT INTO knowledges (id, tenant_id, knowledge_base_id, title, channel, enable_status, created_at) VALUES
+ ('hidden', 1, 'kb', 'same.md', 'git_repo', 'disabled', '2026-03-03'),
+ ('active', 1, 'kb', 'same.md', 'git_repo', 'enabled', '2026-03-02'),
+ ('web', 1, 'kb', 'same.md', 'web', 'disabled', '2026-03-01')`).Error)
+	repo := NewKnowledgeRepository(db)
+	ctx := context.Background()
+	rows, total, err := repo.ListPagedKnowledgeByKnowledgeBaseID(ctx, 1, "kb", &types.Pagination{Page: 1, PageSize: 1}, types.KnowledgeListFilter{})
+	require.NoError(t, err)
+	require.Equal(t, int64(3), total)
+	require.Len(t, rows, 1)
+	require.Equal(t, "hidden", rows[0].ID)
+	scopes := []types.KnowledgeSearchScope{{TenantID: 1, KBID: "kb"}}
+	for offset, want := range []string{"active", "web"} {
+		rows, more, total, err := repo.SearchKnowledgeInScopes(ctx, scopes, "same", offset, 1, nil)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, want, rows[0].ID)
+		assert.Equal(t, int64(2), total)
+		assert.Equal(t, offset == 0, more)
+	}
+}

@@ -77,7 +77,7 @@ func (r gitChunkKB) GetKnowledgeBaseByID(context.Context, string) (*types.Knowle
 }
 
 func TestGitPublishQueue(t *testing.T) {
-	for _, scenario := range []string{"third_generation", "third_paused", "third_mixed", "third_mixed_failed", "third_mixed_queries", "third_queries", "third_limit", "second_engine", "second_no_history", "second_multi", "second_busy", "second_key", "second_write_key", "second_root_key", "second_chain", "second_chain_revoke", "second_completion", "repreview_update", "repreview_update_changed", "retry_snapshot", "retry_enqueue", "retry_busy", "retry_busy_after", "retry_repreview", "retry_repreview_changed", "retry_repreview_edit", "retry_repreview_revoked", "target_snapshot", "target_moved", "target_changed", "target_modified_binding", "target_busy", "retry_update", "retry_edit", "retry_role", "retry_stale", "retry_edited_after", "edit_before_root", "subtask_stalled", "key_before_root", "index_stalled", "claim_transient", "recover_manual", "recover_long", "recover_queue", "recover_claim", "recover_submitted", "recover_processing", "recover_late", "recover_missing", "recover_done", "recover_revoked", "target_missing", "target_unhealthy", "delete_rollback", "question_auto", "question_regenerate_preview", "delete_all_preview", "delete_preview", "question_preview", "delete_write", "question_write", "question_complete", "clear_preview", "copy_preview", "copy_claim", "copy_write", "bounded", "success", "disabled", "disabled_write", "moved", "description", "auto_summary", "quota", "filename", "storage", "save_unknown", "tag", "tag_write", "auto_before", "auto_after", "auto_rollback", "auto_mixed", "auto_clear_write", "storage_update", "revoked", "empty", "edited", "version", "owner", "late", "failed", "updated", "unchanged", "cross_repo", "key_wait", "key_revoked", "key_valid", "key_scoped", "index_pending", "missing_index"} {
+	for _, scenario := range []string{"disable_confirm", "disable_reselected", "disable_revoked", "disable_retry", "disable_rebuild", "disable_restore_failed", "disable_restore", "disable_changed", "disable_rename_failed", "third_generation", "third_paused", "third_mixed", "third_mixed_failed", "third_mixed_queries", "third_queries", "third_limit", "second_engine", "second_no_history", "second_multi", "second_busy", "second_key", "second_write_key", "second_root_key", "second_chain", "second_chain_revoke", "second_completion", "repreview_update", "repreview_update_changed", "retry_snapshot", "retry_enqueue", "retry_busy", "retry_busy_after", "retry_repreview", "retry_repreview_changed", "retry_repreview_edit", "retry_repreview_revoked", "target_snapshot", "target_moved", "target_changed", "target_modified_binding", "target_busy", "retry_update", "retry_edit", "retry_role", "retry_stale", "retry_edited_after", "edit_before_root", "subtask_stalled", "key_before_root", "index_stalled", "claim_transient", "recover_manual", "recover_long", "recover_queue", "recover_claim", "recover_submitted", "recover_processing", "recover_late", "recover_missing", "recover_done", "recover_revoked", "target_missing", "target_unhealthy", "delete_rollback", "question_auto", "question_regenerate_preview", "delete_all_preview", "delete_preview", "question_preview", "delete_write", "question_write", "question_complete", "clear_preview", "copy_preview", "copy_claim", "copy_write", "bounded", "success", "disabled", "disabled_write", "moved", "description", "auto_summary", "quota", "filename", "storage", "save_unknown", "tag", "tag_write", "auto_before", "auto_after", "auto_rollback", "auto_mixed", "auto_clear_write", "storage_update", "revoked", "empty", "edited", "version", "owner", "late", "failed", "updated", "unchanged", "cross_repo", "key_wait", "key_revoked", "key_valid", "key_scoped", "index_pending", "missing_index"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, ctx := memberPreviewFixture(t)
 			db := f.db
@@ -1125,6 +1125,191 @@ func TestGitPublishQueue(t *testing.T) {
 				require.Equal(t, 1, v.Results[0].Attempt)
 				require.NoError(t, db.Table("git_preview_tasks").Where("status='completed'").Count(&count).Error)
 				require.EqualValues(t, 1, count)
+				return
+			}
+			if scenario == "disable_rename_failed" {
+				cache.entries[0].Path = "renamed.md"
+				renamed, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+				require.NoError(t, err)
+				require.Equal(t, 1, renamed.Counts[types.GitPendingDisable])
+				_, err = s.PublishGit(ctx, f.ds.ID, renamed.ID, true)
+				require.NoError(t, err)
+				require.Len(t, q, 1)
+				require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+				require.NoError(t, db.Exec("UPDATE knowledges SET parse_status='failed' WHERE id<>?", id).Error)
+				require.NoError(t, db.Exec("UPDATE knowledge_processing_spans SET status='failed' WHERE knowledge_id<>?", id).Error)
+				require.Len(t, q, 1)
+				require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+				failed, err := s.GetGitTask(ctx, f.ds.ID, renamed.ID, 1, 10)
+				require.NoError(t, err)
+				require.Equal(t, "native_failed", failed.Results[1].Reason)
+				fresh, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+				require.NoError(t, err)
+				require.False(t, fresh.CanDisable())
+				_, err = s.DisableGit(ctx, f.ds.ID, fresh.ID, []string{"a.md"})
+				require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
+				var enabled int64
+				require.NoError(t, db.Table("knowledges").Where("id=? AND enable_status='enabled' AND deleted_at IS NULL", id).Count(&enabled).Error)
+				require.EqualValues(t, 1, enabled)
+				return
+			}
+			if scenario == "disable_reselected" || scenario == "disable_revoked" {
+				entry := cache.entries[0]
+				testGitDisableConfirm(t, s, f, ctx, cache.previewCache, id)
+				cache.err = nil
+				if scenario == "disable_reselected" {
+					cache.entries = []gitrepo.Entry{entry}
+				} else {
+					require.NoError(t, db.Exec("UPDATE users SET is_active=false").Error)
+				}
+				require.Len(t, q, 1)
+				require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+				var n int64
+				require.NoError(t, db.Table("git_disable_items").Where("knowledge_id=? AND status='failed' AND disabled_at IS NULL", id).Count(&n).Error)
+				require.EqualValues(t, 1, n)
+				require.NoError(t, db.Table("knowledges").Where("id=? AND enable_status='enabled'", id).Count(&n).Error)
+				require.EqualValues(t, 1, n)
+				if scenario == "disable_reselected" {
+					require.NoError(t, db.Exec("UPDATE git_preview_tasks SET status='partial' WHERE id=?", v.ID).Error)
+					failed, err := s.GetGitTask(ctx, f.ds.ID, "", 1, 10)
+					require.NoError(t, err)
+					require.Equal(t, v.PreviewID, failed.PreviousFailedPreviewID)
+					fresh, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+					require.NoError(t, err)
+					_, err = s.PublishGit(ctx, f.ds.ID, fresh.ID, true)
+					require.NoError(t, err)
+					latest, err := s.GetGitTask(ctx, f.ds.ID, "", 1, 10)
+					require.NoError(t, err)
+					require.Equal(t, fresh.ID, latest.PreviewID)
+					require.Equal(t, failed.PreviewID, latest.PreviousFailedPreviewID)
+					history, err := s.GetGitTask(ctx, f.ds.ID, latest.PreviousFailedPreviewID, 1, 10)
+					require.NoError(t, err)
+					require.Equal(t, v.PreviewID, history.PreviousFailedPreviewID)
+				}
+				return
+			}
+			if scenario == "disable_retry" {
+				testGitDisableConfirm(t, s, f, ctx, cache.previewCache, id)
+				require.Len(t, q, 1)
+				lost := <-q
+				require.NoError(t, s.RecoverGitPublications(t.Context()))
+				require.Len(t, q, 1)
+				require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+				failed, err := s.GetGitTask(ctx, f.ds.ID, "", 1, 10)
+				require.NoError(t, err)
+				require.Equal(t, types.GitDisableTaskVersion, failed.PublicationVersion)
+				pid := failed.PreviewID
+				other := types.WithCaller(ctx, types.Caller{TenantID: 1, UserID: "other", Role: types.TenantRoleAdmin})
+				for _, preview := range []string{"", pid} {
+					_, err := s.GetGitTask(other, f.ds.ID, preview, 1, 10)
+					require.Error(t, err)
+				}
+				require.Equal(t, "failed", failed.Status)
+				require.True(t, failed.Results[0].Retryable)
+				cache.err = nil
+				task, err := s.RetryGit(ctx, f.ds.ID, pid, 0, failed.Generation)
+				require.NoError(t, err)
+				require.Greater(t, task.Generation, failed.Generation)
+				_, err = s.RetryGit(ctx, f.ds.ID, pid, 0, failed.Generation)
+				require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
+				require.NoError(t, s.ProcessGitPublication(t.Context(), lost))
+				require.Len(t, q, 1)
+				require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+				done, err := s.GetGitTask(ctx, f.ds.ID, pid, 1, 10)
+				require.NoError(t, err)
+				require.Equal(t, "completed", done.Status)
+				require.Equal(t, "disabled", done.Results[0].Status)
+				require.Equal(t, id, done.Results[0].KnowledgeID)
+				return
+			}
+			if scenario == "disable_rebuild" || scenario == "disable_restore" || scenario == "disable_changed" || scenario == "disable_restore_failed" {
+				original := cache.entries[0]
+				testGitDisableConfirm(t, s, f, ctx, cache.previewCache, id)
+				cache.err = nil
+				require.Len(t, q, 1)
+				job := <-q
+				require.NoError(t, s.ProcessGitPublication(t.Context(), job))
+				check := func(status string) {
+					t.Helper()
+					var n int64
+					require.NoError(t, db.Table("knowledges").Where("id=? AND enable_status=?", id, status).Count(&n).Error)
+					require.EqualValues(t, 1, n)
+				}
+				check("disabled")
+				empty, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+				require.NoError(t, err)
+				require.Empty(t, empty.Changes)
+				if scenario == "disable_rebuild" {
+					require.NoError(t, db.Exec("UPDATE chunks SET index_status='failed' WHERE knowledge_id=?", id).Error)
+				} else if scenario != "disable_restore" {
+					cache.body = "new body"
+					original.BlobID = strings.Repeat("d", 40)
+					original.FileHash = fmt.Sprintf("%x", md5.Sum([]byte(cache.body)))
+					original.Size = int64(len(cache.body))
+				}
+				cache.entries = []gitrepo.Entry{original}
+				fresh, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+				require.NoError(t, err)
+				require.Equal(t, "restore", fresh.Changes[0].Reason)
+				if scenario == "disable_restore" {
+					require.Equal(t, "restore", fresh.Changes[0].Kind)
+					require.NoError(t, db.Exec("UPDATE chunks SET content_revision=1 WHERE knowledge_id=?", id).Error)
+					_, err = s.PublishGit(ctx, f.ds.ID, fresh.ID, false)
+					require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
+					check("disabled")
+					require.NoError(t, db.Exec("UPDATE chunks SET content_revision=0 WHERE knowledge_id=?", id).Error)
+				}
+				check("disabled")
+				_, err = s.PublishGit(ctx, f.ds.ID, fresh.ID, false)
+				require.NoError(t, err)
+				require.Len(t, q, 1)
+				require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+				if scenario != "disable_restore" {
+					pending, err := s.GetGitTask(ctx, f.ds.ID, fresh.ID, 1, 10)
+					require.NoError(t, err)
+					require.Equal(t, id, pending.Results[0].PreviousID)
+					id = pending.Results[0].KnowledgeID
+					require.NotEmpty(t, id)
+					if scenario == "disable_restore_failed" {
+						require.NoError(t, db.Exec("UPDATE knowledges SET parse_status='failed' WHERE id=?", id).Error)
+						require.NoError(t, db.Exec("UPDATE knowledge_processing_spans SET status='failed' WHERE knowledge_id=?", id).Error)
+						require.Len(t, q, 1)
+						require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+						failed, e := s.GetGitTask(ctx, f.ds.ID, fresh.ID, 1, 10)
+						require.NoError(t, e)
+						require.Equal(t, "native_failed", failed.Results[0].Reason)
+						require.True(t, failed.Results[0].Retryable)
+						var count int64
+						require.NoError(t, db.Table("git_publications").Where("disabled_task_id<>'' AND knowledge_id=?", pending.Results[0].PreviousID).Count(&count).Error)
+						require.EqualValues(t, 1, count)
+						_, e = s.RetryGit(ctx, f.ds.ID, fresh.ID, 0, failed.Generation)
+						require.NoError(t, e)
+						require.Len(t, q, 1)
+						require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+						pending, e = s.GetGitTask(ctx, f.ds.ID, fresh.ID, 1, 10)
+						require.NoError(t, e)
+						require.Equal(t, id, pending.Results[0].KnowledgeID)
+					}
+					require.Len(t, q, 1)
+					require.NoError(t, db.Exec("UPDATE knowledges SET parse_status='completed',enable_status='enabled' WHERE id=?", id).Error)
+					require.NoError(t, db.Exec("UPDATE knowledge_processing_spans SET status='done' WHERE knowledge_id=? AND attempt=?", id, pending.Results[0].Attempt).Error)
+					require.NoError(t, db.Create(&types.KnowledgeProcessingSpan{KnowledgeID: id, Attempt: pending.Results[0].Attempt, Kind: "stage", Name: "embedding", Status: "done", SpanID: uuid.NewString()}).Error)
+					require.NoError(t, db.Exec("INSERT INTO chunks(id,tenant_id,knowledge_base_id,knowledge_id,content_revision) VALUES('restored',1,?,?,0)", f.ds.KnowledgeBaseID, id).Error)
+					require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+				}
+				view, err := s.GetGitTask(ctx, f.ds.ID, fresh.ID, 1, 10)
+				require.NoError(t, err)
+				require.Equal(t, "completed", view.Status, "%+v", view.Results)
+				require.Equal(t, id, view.Results[0].KnowledgeID)
+				require.NoError(t, s.ProcessGitPublication(t.Context(), job))
+				check("enabled")
+				next, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+				require.NoError(t, err)
+				require.Equal(t, types.GitUnchanged, next.Changes[0].Kind, "%+v", next.Changes[0])
+				return
+			}
+			if scenario == "disable_confirm" {
+				testGitDisableConfirm(t, s, f, ctx, cache.previewCache, id)
 				return
 			}
 			if scenario == "success" {

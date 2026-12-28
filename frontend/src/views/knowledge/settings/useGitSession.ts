@@ -8,6 +8,7 @@ const sessionKeys = new Set([
 export function useGitSession() {
   const auth = useAuthStore()
   const available = ref(false)
+  const identity = ref(0)
 
   function matchesStorage() {
     if (!auth.hasRole('admin') || !auth.currentUserId || !auth.effectiveTenantId) return false
@@ -41,7 +42,11 @@ export function useGitSession() {
     if (event.key === null || sessionKeys.has(event.key)) checkSession()
   }
 
-  watch(() => [auth.currentUserId, auth.effectiveTenantId, auth.hasRole('admin'), auth.token], checkSession, { immediate: true })
+  watch([() => auth.currentUserId, () => auth.effectiveTenantId], () => {
+    identity.value++
+    checkSession()
+  }, { flush: 'sync' })
+  watch([() => auth.hasRole('admin'), () => auth.token], checkSession, { immediate: true, flush: 'sync' })
   window.addEventListener('storage', onStorage)
   window.addEventListener('pageshow', checkSession)
   onBeforeUnmount(() => {
@@ -49,10 +54,11 @@ export function useGitSession() {
     window.removeEventListener('pageshow', checkSession)
   })
   function sessionGuard() {
+    const revision = identity.value
     const user = auth.currentUserId
     const tenant = auth.effectiveTenantId
-    return () => user === auth.currentUserId && tenant === auth.effectiveTenantId && checkSession()
+    return () => revision === identity.value && user === auth.currentUserId && tenant === auth.effectiveTenantId && checkSession()
   }
 
-  return { available, checkSession, sessionGuard }
+  return { available, identity, checkSession, sessionGuard }
 }

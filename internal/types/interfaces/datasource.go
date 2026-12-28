@@ -9,6 +9,7 @@ import (
 
 // DataSourceService defines the interface for data source management operations
 type DataSourceService interface {
+	DisableGit(context.Context, string, string, []string) (*types.GitPreviewTask, error)
 	PublishGit(context.Context, string, string, bool) (*types.GitPreviewTask, error)
 	RetryGit(context.Context, string, string, int, int) (*types.GitPreviewTask, error)
 	GetGitTask(context.Context, string, string, int, int) (*types.GitTaskView, error)
@@ -103,6 +104,10 @@ type GitPublicationRepository interface {
 	ClaimGitPath(ctx context.Context, scope *types.GitPreview, taskID, name string) (*types.GitClaim, error)
 	CompleteGitPath(ctx context.Context, claim types.GitClaim, knowledgeID string) error
 	AbortGitPath(ctx context.Context, claim types.GitClaim) error
+}
+
+type GitDisableRepository interface {
+	ConsumeGitDisable(ctx context.Context, p *types.GitPreview, paths []string, validate func(*types.DataSource, []types.GitBinding, types.GitDocuments) error) (*types.GitPreviewTask, error)
 }
 
 type GitPreviewRepository interface {

@@ -56,10 +56,11 @@ func writeGitPreview(c *gin.Context, p *types.GitPreview, err error, page, size 
 	view.Changes = p.Page(page, size)
 	c.JSON(http.StatusOK, struct {
 		types.GitPreview
-		PageNumber int `json:"page"`
-		PageSize   int `json:"page_size"`
-		Total      int `json:"total"`
-	}{view, page, size, len(p.Changes)})
+		PageNumber int  `json:"page"`
+		PageSize   int  `json:"page_size"`
+		Total      int  `json:"total"`
+		CanDisable bool `json:"can_disable"`
+	}{view, page, size, len(p.Changes), p.CanDisable()})
 }
 
 func (h *DataSourceHandler) PreviewGit(c *gin.Context) {
@@ -118,6 +119,23 @@ func (h *DataSourceHandler) RetryGit(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, task)
+}
+
+func (h *DataSourceHandler) DisableGit(c *gin.Context) {
+	// 只接受一个 paths 字段，避免重复字段覆盖管理员选择。
+	d := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10))
+	token := func(want any) bool { v, err := d.Token(); return err == nil && v == want }
+	var paths []string
+	if !token(json.Delim('{')) || !token("paths") || d.Decode(&paths) != nil || !token(json.Delim('}')) || d.Decode(new(any)) != io.EOF {
+		gitPreviewError(c, datasource.ErrInvalidConfig)
+		return
+	}
+	task, err := h.service.DisableGit(c.Request.Context(), c.Param("id"), c.Param("previewID"), paths)
+	if err != nil {
+		gitPreviewError(c, err)
+		return
+	}
+	c.JSON(http.StatusAccepted, task)
 }
 
 func (h *DataSourceHandler) ConfirmGit(c *gin.Context) {

@@ -634,3 +634,16 @@ func TestSpanTracker_FailSpan_ClosesRootWithUnusedRetries(t *testing.T) {
 		})
 	}
 }
+
+func TestSpanTrackerGitTerminalHeartbeat(t *testing.T) {
+	_, db := setupSpanTrackerTest(t)
+	require.NoError(t, db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY, channel text, parse_status text, updated_at datetime, deleted_at datetime);
+ INSERT INTO knowledges VALUES ('failed','git_repo','failed','2000-01-01',NULL),('active','git_repo','processing','2000-01-01',NULL),('other',NULL,'failed','2000-01-01',NULL),('done','git_repo','completed','2000-01-01',NULL),('cancelled','git_repo','cancelled','2000-01-01',NULL)`).Error)
+	tracker := &spanTracker{db: db}
+	for _, id := range []string{"failed", "active", "other", "done", "cancelled"} {
+		tracker.touchKnowledgeHeartbeat(t.Context(), id, types.SpanKindRoot)
+	}
+	var touched []string
+	require.NoError(t, db.Table("knowledges").Where("updated_at <> '2000-01-01'").Order("id").Pluck("id", &touched).Error)
+	require.Equal(t, []string{"active", "other"}, touched)
+}

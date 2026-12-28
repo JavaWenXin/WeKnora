@@ -19,7 +19,7 @@ import (
 // Overlap is measured against the smaller token set (in practice the query).
 // Jaccard divided by the union, so a query of about 8 terms against a chunk of
 // a few hundred never passed 0.05 and the 0.15 threshold kept nothing.
-func filterHistoryResults(
+func (p *PluginMerge) filterHistoryResults(
 	ctx context.Context,
 	chatManage *types.ChatManage,
 	currentResults []*types.SearchResult,
@@ -41,6 +41,28 @@ func filterHistoryResults(
 		return nil
 	}
 
+	var ids []string
+	seen := make(map[string]bool)
+	for _, r := range raw {
+		if r != nil && r.MatchType != types.MatchTypeWebSearch && r.KnowledgeID != "" && !seen[r.KnowledgeID] {
+			ids = append(ids, r.KnowledgeID)
+			seen[r.KnowledgeID] = true
+		}
+	}
+	allowed := make(map[string]bool, len(ids))
+	if len(ids) > 0 {
+		documents, err := p.knowledgeRepo.GetKnowledgeBatchByIDOnly(ctx, ids)
+		if err != nil {
+			pipelineWarn(ctx, "Merge", "history_lookup_failed", map[string]interface{}{"error": err.Error()})
+		} else {
+			for _, k := range documents {
+				if k != nil && !searchutil.IsDisabledGitKnowledge(k) {
+					allowed[k.ID] = true
+				}
+			}
+		}
+	}
+
 	// Build a set of chunk IDs already in current results for fast dedup
 	existingIDs := make(map[string]struct{}, len(currentResults))
 	for _, r := range currentResults {
@@ -57,6 +79,9 @@ func filterHistoryResults(
 
 	var filtered []*types.SearchResult
 	for _, r := range raw {
+		if r == nil || (r.MatchType != types.MatchTypeWebSearch && r.KnowledgeID != "" && !allowed[r.KnowledgeID]) {
+			continue
+		}
 		if _, exists := existingIDs[r.ID]; exists {
 			continue
 		}
@@ -76,6 +101,7 @@ func filterHistoryResults(
 		}
 		r.Metadata["history_similarity"] = strings.TrimRight(strings.TrimRight(
 			fmt.Sprintf("%.4f", sim), "0"), ".")
+		existingIDs[r.ID] = struct{}{}
 		filtered = append(filtered, r)
 
 		pipelineInfo(ctx, "Merge", "history_filter_keep", map[string]interface{}{

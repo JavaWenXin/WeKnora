@@ -151,6 +151,7 @@ func TestGitPreviewReadOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, zero.Confirmable)
 	require.True(t, zero.ZeroMatches)
+	require.False(t, zero.CanDisable())
 	require.Equal(t, []string{"gone.md"}, zero.UnmatchedInclude)
 	require.Equal(t, before, snapshot())
 	r.rows[0], r.rows[1] = r.rows[1], r.rows[0]
@@ -671,6 +672,35 @@ func TestGitPreviewReconcile(t *testing.T) {
 		return p
 	}
 	exec(`INSERT INTO knowledges(id,tenant_id,knowledge_base_id,file_name,channel,metadata) VALUES('other',1,?,'other.md','web','{"path":["other"]}')`, kb)
+	scan := cache.scan
+	cache.scan = func(*gitrepo.Rules) gitrepo.ManifestResult { return gitrepo.ManifestResult{SHA: head} }
+	removed := preview("gone.md")
+	require.False(t, removed.Confirmable)
+	require.True(t, removed.CanDisable())
+	loaded, err := s.GetGitPreview(ctx, f.ds.ID, removed.ID)
+	require.NoError(t, err)
+	require.True(t, loaded.CanDisable())
+	exec(`UPDATE chunks SET index_status='failed'`)
+	require.False(t, preview("gone.md").CanDisable())
+	exec(`UPDATE chunks SET index_status='ready'`)
+	cache.scan = func(*gitrepo.Rules) gitrepo.ManifestResult {
+		return gitrepo.ManifestResult{SHA: head, Entries: []gitrepo.Entry{{Path: "renamed.md", BlobID: previewBlob, FileHash: hash}}}
+	}
+	renamed := preview("**")
+	require.Equal(t, 1, renamed.Counts[types.GitAdded])
+	require.Equal(t, 1, renamed.Counts[types.GitPendingDisable])
+	require.False(t, renamed.CanDisable())
+	require.True(t, renamed.Confirmable)
+	_, err = s.ConfirmGit(ctx, f.ds.ID, renamed.ID, true)
+	require.NoError(t, err)
+	consumed, err := s.GetGitPreview(ctx, f.ds.ID, renamed.ID)
+	require.NoError(t, err)
+	require.Zero(t, consumed.DisableVersion)
+	require.False(t, consumed.CanDisable())
+	var enabled string
+	require.NoError(t, f.db.Raw(`SELECT enable_status FROM knowledges WHERE id='doc'`).Scan(&enabled).Error)
+	require.Equal(t, "enabled", enabled)
+	cache.scan = scan
 	first := preview("a.md")
 	require.Equal(t, types.GitUnchanged, first.Changes[0].Kind)
 	expanded := preview("**")

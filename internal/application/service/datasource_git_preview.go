@@ -56,10 +56,17 @@ func BuildDiff(entries []gitrepo.Entry, previous []types.GitBinding) []types.Git
 		default:
 			c.Kind = types.GitUnchanged
 		}
+		if b.DisabledTaskID != "" && (c.Kind == types.GitUpdated || c.Kind == types.GitUnchanged) {
+			if c.Kind == types.GitUnchanged {
+				c.Kind = types.GitRestore
+			}
+			c.Reason = "restore"
+			c.RestoreTaskID = b.DisabledTaskID
+		}
 		changes = append(changes, c)
 	}
 	for _, b := range remaining {
-		if !b.Owned || b.IntentID != "" && b.KnowledgeID == "" {
+		if !b.Owned || b.DisabledTaskID != "" || b.IntentID != "" && b.KnowledgeID == "" {
 			continue
 		}
 		c := types.GitChange{Path: b.Path, Kind: types.GitPendingDisable, Reason: "outside_selection", BindingVersion: b.Version}
@@ -233,9 +240,13 @@ func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string
 	if err != nil {
 		return nil, err
 	}
+	disableReady := true
 	byPath := map[string]types.GitBinding{}
 	for _, b := range previous {
 		byPath[b.Path] = b
+		if b.Owned && (b.IntentID != "" || b.KnowledgeID == "" || b.FileHash == "" || b.DataSourceID != ds.ID) {
+			disableReady = false
+		}
 	}
 	choices := map[string]bool{}
 	for _, name := range separate {
@@ -247,6 +258,10 @@ func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string
 	for i := range preview.Changes {
 		c := &preview.Changes[i]
 		if c.Kind != types.GitSkipped && c.Kind != types.GitConflict {
+			doc := docs.ByID[byPath[c.Path].KnowledgeID]
+			if c.Kind == types.GitRestore && !doc.IndexReady && doc.Rebuildable {
+				c.Kind = types.GitUpdated
+			}
 			reason := gitrepo.Conflict(docs, ds.ID, gitrepo.ExternalID(repo, branch, c.Path), byPath[c.Path], *c)
 			if old, ok := docs.Recoveries[c.Path]; ok && (reason == "existing_source" || reason == "target_unhealthy" || reason == "manually_modified") && !docs.Hashes[c.FileHash] && c.Kind != types.GitPendingDisable && len(c.FileHash) == 32 && len(c.BlobID) == 40 && (old.BlobID != c.BlobID || old.FileHash == c.FileHash) {
 				c.Kind = types.GitUpdated
@@ -268,6 +283,9 @@ func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string
 	}
 	preview.ZeroMatches = len(m.Entries) == preview.Counts[types.GitSkipped]
 	preview.Confirmable = !preview.ZeroMatches
+	if disableReady && preview.Counts[types.GitPendingDisable] > 0 {
+		preview.DisableVersion = 1
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -316,6 +334,7 @@ func (s *DataSourceService) GetGitPreview(ctx context.Context, id, previewID str
 	}
 	if task != nil {
 		p.Confirmable = false
+		p.DisableVersion = 0
 	} else if !time.Now().Before(p.ExpiresAt) {
 		return nil, types.ErrGitPreviewInvalid
 	}
@@ -332,6 +351,9 @@ func (s *DataSourceService) PublishGit(ctx context.Context, id, previewID string
 
 func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string, confirmRemoval, publish bool) (*types.GitPreviewTask, error) {
 	p, task, err := s.loadPreview(ctx, id, previewID)
+	if task != nil && task.PublicationVersion == types.GitDisableTaskVersion {
+		return nil, types.ErrGitPreviewInvalid
+	}
 	if err != nil || task != nil {
 		return task, err
 	}
@@ -341,19 +363,43 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 	if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval {
 		return nil, types.ErrGitRemovalRequired
 	}
+	task, created, err := s.withGitConfirmation(ctx, id, p, func(validate gitPreviewValidator) (*types.GitPreviewTask, error) {
+		return s.dsRepo.(interfaces.GitPreviewRepository).ConsumeGitPreview(ctx, p, confirmRemoval, validate, publish)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if task.PublicationVersion == types.GitDisableTaskVersion {
+		return nil, types.ErrGitPreviewInvalid
+	}
+	if created && publish && task.Status == "queued" {
+		s.dispatchGit(task, false)
+	}
+	return task, nil
+}
+
+type gitPreviewValidator = func(*types.DataSource, []types.GitBinding, types.GitDocuments) error
+
+func (s *DataSourceService) withGitConfirmation(ctx context.Context, id string, p *types.GitPreview, consume func(gitPreviewValidator) (*types.GitPreviewTask, error)) (*types.GitPreviewTask, bool, error) {
+	return s.verifyGitSnapshot(ctx, id, p, nil, consume)
+}
+
+func (s *DataSourceService) verifyGitSnapshot(ctx context.Context, id string, p *types.GitPreview, execution *types.GitPreviewTask, consume func(gitPreviewValidator) (*types.GitPreviewTask, error)) (*types.GitPreviewTask, bool, error) {
 	in, out, rules, err := previewRules(p.Include, p.Exclude)
 	if err != nil || gitDigest([][]string{in, out}) != p.RulesDigest {
-		return nil, types.ErrGitPreviewInvalid
+		return nil, false, types.ErrGitPreviewInvalid
 	}
 	source, err := s.gitSource(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	limit := utils.GetMaxFileSize()
 	store, ok := s.dsRepo.(interfaces.GitPreviewRepository)
 	if !ok {
-		return nil, errGitBindings
+		return nil, false, errGitBindings
 	}
+	var task *types.GitPreviewTask
+	created := false
 	// 等待缓存锁期间另一进程可能已确认，同一操作者重试无需再次访问仓库。
 	load := func(ctx context.Context) (*types.DataSourceConfig, error) {
 		cfg, err := source.load(ctx)
@@ -367,11 +413,15 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 		if err != nil {
 			return nil, err
 		}
-		if existing != nil {
+		if execution != nil {
+			if existing == nil || existing.ID != execution.ID || existing.Generation != execution.Generation || existing.Status != "queued" {
+				return nil, types.ErrGitPreviewInvalid
+			}
+		} else if existing != nil {
 			task = existing
 			return nil, errGitAlreadyConfirmed
 		}
-		if !time.Now().Before(p.ExpiresAt) || gitrepo.ConfigVersion(source.current, limit) != p.ConfigVersion {
+		if execution == nil && !time.Now().Before(p.ExpiresAt) || gitrepo.ConfigVersion(source.current, limit) != p.ConfigVersion {
 			return nil, types.ErrGitPreviewInvalid
 		}
 		previous, err := loadGitManifestBindings(ctx, store, source.current, rules)
@@ -383,7 +433,6 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 		}
 		return cfg, nil
 	}
-	created := false
 	err = s.gitCache.WithManifest(ctx, source.tenant, id, load, rules, limit, func(ctx context.Context, m gitrepo.ManifestResult) error {
 		if source.current == nil || !validGitManifest(m) {
 			return types.ErrGitPreviewInvalid
@@ -404,6 +453,7 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 				return err
 			}
 			current.ID, current.ExpiresAt = p.ID, p.ExpiresAt
+			current.PublicationCount = p.PublicationCount
 			if !reflect.DeepEqual(current, p) {
 				return types.ErrGitPreviewInvalid
 			}
@@ -411,17 +461,14 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 			return nil
 		}
 		var consumeErr error
-		task, consumeErr = store.ConsumeGitPreview(ctx, p, confirmRemoval, validate, publish)
+		task, consumeErr = consume(validate)
 		return consumeErr
 	})
-	if task != nil {
-		if created && publish && task.Status == "queued" {
-			s.dispatchGit(task, false)
-		}
-		return task, nil
+	if err != nil && !errors.Is(err, errGitAlreadyConfirmed) {
+		return nil, false, err
 	}
-	if err == nil {
-		err = types.ErrGitPreviewInvalid
+	if task == nil {
+		return nil, false, types.ErrGitPreviewInvalid
 	}
-	return nil, err
+	return task, created, nil
 }

@@ -162,7 +162,7 @@ export function resolveResourceAncestors(id: string, resourceIds: string[]) {
   return post(`/api/v1/datasource/${id}/resource-ancestors`, { resource_ids: resourceIds }, { timeout: 120000 })
 }
 
-export type GitChangeKind = 'added' | 'updated' | 'unchanged' | 'pending_disable' | 'conflict' | 'skipped'
+export type GitChangeKind = 'added' | 'updated' | 'restore' | 'unchanged' | 'pending_disable' | 'conflict' | 'skipped'
 
 export interface GitChange {
   path: string
@@ -184,9 +184,10 @@ export interface GitPreview {
   exclude: string[] | null
   unmatched_include: string[] | null
   unmatched_exclude: string[] | null
+  can_disable: boolean
   zero_matches: boolean
   confirmable: boolean
-  counts: Record<GitChangeKind, number>
+  counts: Partial<Record<GitChangeKind, number>>
   changes: GitChange[]
   page: number
   page_size: number
@@ -205,7 +206,7 @@ export interface GitTaskResult extends GitChange {
   ordinal: number
   retryable: boolean
   retrieval_interrupted: boolean
-  status: 'queued' | 'submitted' | 'processing' | 'completed' | 'skipped' | 'uncertain' | 'failed'
+  status: 'queued' | 'submitted' | 'processing' | 'completed' | 'disabled' | 'restored' | 'skipped' | 'uncertain' | 'failed'
   knowledge_id?: string
   attempt?: number
   source_url?: string
@@ -220,6 +221,11 @@ export interface GitTaskView extends GitPreviewTask {
   page_size: number
   total: number
   results: GitTaskResult[]
+}
+
+export function disableGit(id: string, previewID: string, paths: string[], isSessionCurrent: () => boolean): Promise<GitPreviewTask> {
+  return post<GitPreviewTask>(`${gitPreviewsPath(id)}/${encodeURIComponent(previewID)}/disable`,
+    { paths }, { timeout: 120000, isSessionCurrent })
 }
 
 export function retryGitTask(id: string, previewID: string, ordinal: number, generation: number, isSessionCurrent: () => boolean): Promise<GitPreviewTask> {
@@ -238,17 +244,17 @@ function gitPreviewsPath(id: string) {
   return `/api/v1/datasource/${encodeURIComponent(id)}/git/previews`
 }
 
-export function previewGit(id: string, include: string[], exclude: string[], createSeparate?: string[]): Promise<GitPreview> {
-  return post<GitPreview>(gitPreviewsPath(id), { include, exclude, create_separate: createSeparate }, { timeout: 120000 })
+export function previewGit(id: string, include: string[], exclude: string[], createSeparate: string[] | undefined, isSessionCurrent: () => boolean): Promise<GitPreview> {
+  return post<GitPreview>(gitPreviewsPath(id), { include, exclude, create_separate: createSeparate }, { timeout: 120000, isSessionCurrent })
 }
 
 export function getGitPreview(id: string, previewID: string, page: number): Promise<GitPreview> {
   return get<GitPreview>(`${gitPreviewsPath(id)}/${encodeURIComponent(previewID)}?page=${page}`)
 }
 
-export function confirmGit(id: string, previewID: string, confirmRemoval: boolean, confirmPublish: true): Promise<GitPreviewTask> {
+export function confirmGit(id: string, previewID: string, confirmRemoval: boolean, confirmPublish: true, isSessionCurrent: () => boolean): Promise<GitPreviewTask> {
   return post<GitPreviewTask>(`${gitPreviewsPath(id)}/${encodeURIComponent(previewID)}/confirm`,
-    { confirm_publish: confirmPublish, confirm_removal: confirmRemoval }, { timeout: 120000 })
+    { confirm_publish: confirmPublish, confirm_removal: confirmRemoval }, { timeout: 120000, isSessionCurrent })
 }
 
 export function triggerSync(id: string) {

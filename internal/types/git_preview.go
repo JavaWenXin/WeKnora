@@ -88,6 +88,7 @@ const GitProcessingVersion = "markdown-v1"
 const (
 	GitAdded          = "added"
 	GitUpdated        = "updated"
+	GitRestore        = "restore"
 	GitUnchanged      = "unchanged"
 	GitPendingDisable = "pending_disable"
 	GitConflict       = "conflict"
@@ -116,6 +117,7 @@ type GitDocuments struct {
 	ByID          map[string]GitDocument
 }
 type GitDocument struct {
+	Disabled, IndexReady, Rebuildable                               bool
 	EditedChunks, ManuallyEdited, Healthy                           bool
 	Channel, PublishedSHA, BlobID, SourceURL, RepoURL, Branch, Path string
 	SourceID, ExternalID, FileHash, FileName                        string
@@ -123,7 +125,8 @@ type GitDocument struct {
 }
 
 type GitBinding struct {
-	FingerprintVerified                          bool `json:"-" gorm:"-"`
+	DisabledTaskID                               string `json:"disabled_task_id,omitempty" gorm:"-"`
+	FingerprintVerified                          bool   `json:"-" gorm:"-"`
 	SourceURL                                    string
 	TargetVersion                                string
 	ExternalID, IntentID, FileHash, PublishedSHA string
@@ -138,6 +141,7 @@ type GitBinding struct {
 }
 
 type GitChange struct {
+	RestoreTaskID  string `json:"restore_task_id,omitempty"`
 	RecoveryTaskID string `json:"recovery_task_id,omitempty"`
 	FileHash       string `json:"file_hash,omitempty"`
 	CreateSeparate bool   `json:"create_separate,omitempty"`
@@ -150,6 +154,8 @@ type GitChange struct {
 }
 
 type GitPreview struct {
+	PublicationCount    int64     `json:"publication_count,omitempty"`
+	DisableVersion      int       `json:"disable_version,omitempty"`
 	ExecutionGeneration int       `json:"-" gorm:"-"`
 	PublicationVersion  int       `json:"publication_version,omitempty"`
 	CreateSeparate      []string  `json:"create_separate,omitempty"`

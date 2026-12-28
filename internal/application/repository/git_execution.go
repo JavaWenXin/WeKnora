@@ -26,9 +26,9 @@ func gitCAS(q *gorm.DB) error {
 
 func (r *DataSourceRepository) GitTaskPreviewBefore(ctx context.Context, scope *types.GitPreview, before *types.GitPreviewTask) (string, error) {
 	q := r.db.WithContext(ctx).Table("git_previews p").Joins("JOIN git_preview_tasks t ON t.preview_id=p.id").
-		Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND p.user_id=? AND p.consumed_at IS NOT NULL AND t.status<>'pending'", scope.TenantID, scope.KnowledgeBaseID, scope.DataSourceID, scope.UserID)
+		Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND p.user_id=? AND p.consumed_at IS NOT NULL AND t.status<>'pending' AND t.publication_version IN (1,?)", scope.TenantID, scope.KnowledgeBaseID, scope.DataSourceID, scope.UserID, types.GitDisableTaskVersion)
 	if before != nil {
-		q = q.Where("t.publication_version=1 AND t.status IN ('partial','failed') AND (t.created_at,t.id)<(?,?)", before.CreatedAt, before.ID)
+		q = q.Where("t.status IN ('partial','failed') AND (t.created_at,t.id)<(?,?)", before.CreatedAt, before.ID)
 	}
 	var ids []string
 	if err := q.Order("t.created_at DESC,t.id DESC").Limit(1).Pluck("p.id", &ids).Error; err != nil {
@@ -103,6 +103,20 @@ func (r *DataSourceRepository) CheckGitExecution(ctx context.Context, p *types.G
 func (r *DataSourceRepository) GitResults(ctx context.Context, task *types.GitPreviewTask, start, count int) ([]types.GitPublishResult, error) {
 	if task == nil || start < 0 || count < 1 || count > 100 || start > task.ChangeCount-count {
 		return nil, types.ErrGitPreviewInvalid
+	}
+	if task.PublicationVersion == types.GitDisableTaskVersion {
+		var rows []gitDisableItem
+		if err := r.db.WithContext(ctx).Where("task_id=? AND ordinal>=?", task.ID, start).Order("ordinal").Limit(count).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		if len(rows) != count {
+			return nil, types.ErrGitPreviewInvalid
+		}
+		out := make([]types.GitPublishResult, count)
+		for i, row := range rows {
+			out[i] = types.GitPublishResult{TaskID: task.ID, Ordinal: row.Ordinal, KnowledgeID: row.KnowledgeID, PublishedSHA: row.PublishedSHA, Status: row.Status, Reason: row.Reason, Retryable: task.ChangeCount == 1 && row.Status == "failed" && row.Reason == "verification_failed", GitChange: types.GitChange{Kind: types.GitPendingDisable, Path: row.Path, BindingVersion: row.BindingVersion}}
+		}
+		return out, nil
 	}
 	var rows []gitResultRow
 	err := r.db.WithContext(ctx).Table("git_publish_results").Where("task_id=? AND ordinal>=?", task.ID, start).Order("ordinal").Limit(count).Find(&rows).Error
@@ -359,13 +373,20 @@ func lockGitChunks(tx *gorm.DB, tenant uint64, kb, id string, indexed bool) erro
 }
 
 func checkGitDocumentEdits(tx *gorm.DB, k *types.Knowledge) error {
+	if err := checkGitDocumentProperties(k); err != nil {
+		return err
+	}
+	return checkGitManualEdits(tx, k.ID)
+}
+
+func checkGitDocumentProperties(k *types.Knowledge) error {
 	// Git 文件以原文件名在根目录创建，原生解析会改 updated_at，但不会改这些人工属性。
 	var custom map[string]any
 	if k.Title != k.FileName || k.FolderPath != "" || k.GetMetadata()[types.GitManualDescriptionKey] != "" ||
 		len(k.CustomMetadata) > 0 && (json.Unmarshal(k.CustomMetadata, &custom) != nil || len(custom) > 0) {
 		return &types.GitConflictError{Reason: "manually_modified"}
 	}
-	return checkGitManualEdits(tx, k.ID)
+	return nil
 }
 
 func verifyGitProcessing(tx *gorm.DB, pub gitPublication, id string) error {

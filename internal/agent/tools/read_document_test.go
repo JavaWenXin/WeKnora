@@ -255,6 +255,29 @@ func chunkIDsFromData(t *testing.T, data map[string]interface{}) []string {
 
 // ---- tests -----------------------------------------------------------------
 
+func TestReadDocumentExcludesDisabledGitKnowledge(t *testing.T) {
+	tool, _ := newReadDocumentFixture(3)
+	doc := tool.knowledgeService.(*readDocKnowledgeService).docs["doc-1"]
+	doc.Channel, doc.EnableStatus = types.ConnectorTypeGitRepo, "disabled"
+	for _, id := range []string{"doc-1", "chunk-1"} {
+		t.Run(id, func(t *testing.T) {
+			res, err := tool.Execute(context.Background(), json.RawMessage(fmt.Sprintf(`{"id":"%s"}`, id)))
+			if err == nil || res.Success || !strings.Contains(res.Error, "disabled") {
+				t.Fatalf("disabled document accessible via %s: result=%+v err=%v", id, res, err)
+			}
+		})
+	}
+}
+
+func TestReadDocumentRejectsChunkWithUnknownDocumentStatus(t *testing.T) {
+	tool, _ := newReadDocumentFixture(3)
+	delete(tool.knowledgeService.(*readDocKnowledgeService).docs, "doc-1")
+	res, err := tool.Execute(context.Background(), json.RawMessage(`{"id":"chunk-1"}`))
+	if err == nil || res.Success {
+		t.Fatal("chunk returned without checking its document status")
+	}
+}
+
 func TestReadDocumentRequiresID(t *testing.T) {
 	tool, _ := newReadDocumentFixture(3)
 	res, err := tool.Execute(context.Background(), json.RawMessage(`{}`))

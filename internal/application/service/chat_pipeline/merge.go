@@ -11,15 +11,19 @@ import (
 
 // PluginMerge handles merging of search result chunks
 type PluginMerge struct {
-	chunkRepo    interfaces.ChunkRepository
-	chunkService interfaces.ChunkService // for parent chunk resolution
+	knowledgeRepo interfaces.KnowledgeRepository
+	chunkRepo     interfaces.ChunkRepository
+	chunkService  interfaces.ChunkService // for parent chunk resolution
 }
 
 // NewPluginMerge creates and registers a new PluginMerge instance
-func NewPluginMerge(eventManager *EventManager, chunkRepo interfaces.ChunkRepository, chunkService interfaces.ChunkService) *PluginMerge {
+func NewPluginMerge(eventManager *EventManager, chunkRepo interfaces.ChunkRepository,
+	chunkService interfaces.ChunkService, knowledgeRepo interfaces.KnowledgeRepository,
+) *PluginMerge {
 	res := &PluginMerge{
-		chunkRepo:    chunkRepo,
-		chunkService: chunkService,
+		knowledgeRepo: knowledgeRepo,
+		chunkRepo:     chunkRepo,
+		chunkService:  chunkService,
 	}
 	eventManager.Register(res)
 	return res
@@ -157,7 +161,7 @@ func (p *PluginMerge) injectHistoryResults(
 	chatManage *types.ChatManage,
 	current []*types.SearchResult,
 ) []*types.SearchResult {
-	historyResults := filterHistoryResults(ctx, chatManage, current)
+	historyResults := p.filterHistoryResults(ctx, chatManage, current)
 	if len(historyResults) == 0 {
 		return current
 	}

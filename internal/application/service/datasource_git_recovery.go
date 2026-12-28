@@ -17,11 +17,16 @@ func (s *DataSourceService) RecoverGitPublications(ctx context.Context) error {
 		return errGitBindings
 	}
 	tasks, err := store.ReserveGitRecoveries(ctx)
+	if d, ok := s.dsRepo.(gitDisableStore); ok {
+		pending, e := d.PendingGitDisables(ctx)
+		err = errors.Join(err, e)
+		tasks = append(tasks, pending...)
+	}
 	for _, task := range tasks {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if dispatchErr := s.enqueueGit(gitJob{ID: task.ID, Generation: task.Generation}); dispatchErr != nil {
+		if dispatchErr := s.enqueueGit(gitJob{ID: task.ID, Disable: task.PublicationVersion == types.GitDisableTaskVersion, Generation: task.Generation}); dispatchErr != nil {
 			err = errors.Join(err, dispatchErr)
 		}
 	}

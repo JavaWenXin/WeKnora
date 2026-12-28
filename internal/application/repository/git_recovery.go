@@ -321,6 +321,19 @@ func restoreGitPublishedSHA(tx *gorm.DB, p *types.GitPreview, task *types.GitPre
 	if len(updates) == 0 {
 		return nil
 	}
+	return verifiedGitPublications(tx, p, func(name, sha string, version uint64) error {
+		i, ok := updates[name]
+		if !ok || p.Changes[i].BindingVersion != version {
+			return nil
+		}
+		if err := tx.Model(&types.GitPublishResult{}).Where("task_id=? AND ordinal=? AND path_digest=? AND published_sha='' AND status IN ('queued','submitted','processing')", task.ID, i, gitPathDigest(name)).Update("published_sha", sha).Error; err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func verifiedGitPublications(tx *gorm.DB, p *types.GitPreview, visit func(string, string, uint64) error) error {
 	var records []struct {
 		types.GitPreviewTask                             `gorm:"embedded"`
 		UserID, ConfigVersion, BindingVersion            string
@@ -338,10 +351,6 @@ func restoreGitPublishedSHA(tx *gorm.DB, p *types.GitPreview, task *types.GitPre
 		return err
 	}
 	for _, r := range records {
-		i, ok := updates[r.Path]
-		if !ok || p.Changes[i].BindingVersion != r.Version {
-			continue
-		}
 		scope := types.GitPreview{ID: r.PreviewID, TenantID: p.TenantID, KnowledgeBaseID: p.KnowledgeBaseID, DataSourceID: p.DataSourceID, UserID: r.UserID, ConfigVersion: r.ConfigVersion, BindingVersion: r.BindingVersion}
 		if r.Ordinal < 0 || r.Ordinal >= r.ChangeCount || gitScopeDigest(&scope, &r.GitPreviewTask) != r.ScopeDigest {
 			continue
@@ -350,7 +359,7 @@ func restoreGitPublishedSHA(tx *gorm.DB, p *types.GitPreview, task *types.GitPre
 		if row.decode(r.ScopeDigest) != nil || row.Path != r.Path || row.BlobID != r.BlobID || row.FileHash != r.FileHash || row.BindingVersion != r.Version-1 {
 			continue
 		}
-		if err := tx.Model(&types.GitPublishResult{}).Where("task_id=? AND ordinal=? AND path_digest=? AND published_sha='' AND status IN ('queued','submitted','processing')", task.ID, i, gitPathDigest(r.Path)).Update("published_sha", r.CommitSHA).Error; err != nil {
+		if err := visit(r.Path, r.CommitSHA, r.Version); err != nil {
 			return err
 		}
 	}

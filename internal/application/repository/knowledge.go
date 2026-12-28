@@ -144,10 +144,20 @@ func (r *knowledgeRepository) ListKnowledgeProfileRows(
 	return rows, nil
 }
 
+func excludeDisabledGitKnowledge(query *gorm.DB) *gorm.DB {
+	return query.Where(
+		"(COALESCE(knowledges.channel, '') <> ? OR COALESCE(knowledges.enable_status, '') <> ?)",
+		types.ConnectorTypeGitRepo, "disabled",
+	)
+}
+
 // applyKnowledgeListFilter applies the optional filter dimensions of
 // KnowledgeListFilter to a GORM query. Tenant / knowledge base scoping must be
 // applied by the caller before invoking this helper.
 func applyKnowledgeListFilter(query *gorm.DB, filter types.KnowledgeListFilter) *gorm.DB {
+	if filter.ExcludeDisabledGit {
+		query = excludeDisabledGitKnowledge(query)
+	}
 	if len(filter.TagIDs) > 0 {
 		query = query.Where(
 			"knowledges.id IN (SELECT knowledge_id FROM knowledge_tag_relations WHERE tag_id IN (?))",
@@ -1158,6 +1168,7 @@ func (r *knowledgeRepository) SearchKnowledgeInScopes(
 		Select("knowledges.*, knowledge_bases.name as knowledge_base_name").
 		Joins("JOIN knowledge_bases ON knowledge_bases.id = knowledges.knowledge_base_id AND knowledge_bases.tenant_id = knowledges.tenant_id").
 		Where(scopeCondition, args...).
+		Scopes(excludeDisabledGitKnowledge).
 		Where("knowledge_bases.type = ?", types.KnowledgeBaseTypeDocument).
 		Where("knowledges.deleted_at IS NULL")
 

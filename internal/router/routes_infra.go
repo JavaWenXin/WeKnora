@@ -353,6 +353,7 @@ func RegisterDataSourceRoutes(
 		ds.GET("/:id/git/tasks/latest", g.Admin(), handler.GetGitTask)
 		ds.GET("/:id/git/previews/:previewID/task", g.Admin(), handler.GetGitTask)
 		ds.POST("/:id/git/previews/:previewID/task/retry", g.Admin(), handler.RetryGit)
+		ds.POST("/:id/git/previews/:previewID/disable", g.Admin(), handler.DisableGit)
 		ds.POST("/:id/git/previews/:previewID/confirm", g.Admin(), handler.ConfirmGit)
 
 		// Sync management — Admin+
