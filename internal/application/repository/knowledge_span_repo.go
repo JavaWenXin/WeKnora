@@ -176,6 +176,7 @@ func (r *knowledgeSpanRepository) CreateRoot(
 ) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		w, publishing := ctx.Value(gitWriteKey{}).(gitWrite)
+		var resume *gitAuthorization
 		if publishing {
 			ds, err := lockGitPublication(tx, w.TenantID, w.KnowledgeBaseID, w.DataSourceID)
 			if err != nil {
@@ -192,7 +193,10 @@ func (r *knowledgeSpanRepository) CreateRoot(
 			if err != nil {
 				return err
 			}
-			if ordinal != w.ordinal || (c.RecoveryTaskID != "") != (w.ReplacementID != "") {
+			if w.resume {
+				resume = auth
+			}
+			if ordinal != w.ordinal || !w.resume && (c.RecoveryTaskID != "") != (w.ReplacementID != "") {
 				return types.ErrGitClaimInvalid
 			}
 			if c.RecoveryTaskID != "" {
@@ -200,7 +204,7 @@ func (r *knowledgeSpanRepository) CreateRoot(
 				if err != nil {
 					return err
 				}
-				if old.KnowledgeID != w.ReplacementID || old.ExternalID != w.ExternalID || old.PreviousID != w.KnowledgeID || old.BindingVersion != c.BindingVersion || old.BlobID == c.BlobID {
+				if old.KnowledgeID == "" || !w.resume && old.KnowledgeID != w.ReplacementID || old.ExternalID != w.ExternalID || old.PreviousID != w.KnowledgeID || old.BindingVersion != c.BindingVersion || old.BlobID == c.BlobID {
 					return types.ErrGitClaimInvalid
 				}
 			}
@@ -223,6 +227,18 @@ func (r *knowledgeSpanRepository) CreateRoot(
 				return err
 			}
 			if publishing {
+				if resume != nil {
+					var row gitResultRow
+					if err := tx.Table("git_publish_results").Where("task_id=? AND ordinal=? AND status='submitted' AND knowledge_id=?", w.TaskID, w.ordinal, current.ID).Take(&row).Error; err != nil {
+						return err
+					}
+					if row.decode(resume.task.ScopeDigest) != nil {
+						return types.ErrGitClaimInvalid
+					}
+					if err := verifyUnstartedGit(tx, resume, row.GitPublishResult, expected); err != nil {
+						return err
+					}
+				}
 				if err := checkGitDocumentEdits(tx, &current); err != nil {
 					return err
 				}

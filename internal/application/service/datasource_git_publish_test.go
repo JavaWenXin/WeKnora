@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"slices"
 	"strings"
@@ -55,7 +56,17 @@ func (c *confirmedCache) ReadConfirmed(ctx context.Context, tenant uint64, id st
 	return files, nil
 }
 
+func (s *gitWriteStore) GetFile(context.Context, string) (io.ReadCloser, error) {
+	if s.transient {
+		s.transient = false
+		return nil, io.ErrUnexpectedEOF
+	}
+	return io.NopCloser(strings.NewReader(s.body)), nil
+}
+
 type gitWriteStore struct {
+	transient bool
+	body      string
 	interfaces.FileService
 	beforeWrite func()
 }
@@ -77,7 +88,7 @@ func (r gitChunkKB) GetKnowledgeBaseByID(context.Context, string) (*types.Knowle
 }
 
 func TestGitPublishQueue(t *testing.T) {
-	for _, scenario := range []string{"disable_confirm", "disable_reselected", "disable_revoked", "disable_retry", "disable_rebuild", "disable_restore_failed", "disable_restore", "disable_changed", "disable_rename_failed", "third_generation", "third_paused", "third_mixed", "third_mixed_failed", "third_mixed_queries", "third_queries", "third_limit", "second_engine", "second_no_history", "second_multi", "second_busy", "second_key", "second_write_key", "second_root_key", "second_chain", "second_chain_revoke", "second_completion", "repreview_update", "repreview_update_changed", "retry_snapshot", "retry_enqueue", "retry_busy", "retry_busy_after", "retry_repreview", "retry_repreview_changed", "retry_repreview_edit", "retry_repreview_revoked", "target_snapshot", "target_moved", "target_changed", "target_modified_binding", "target_busy", "retry_update", "retry_edit", "retry_role", "retry_stale", "retry_edited_after", "edit_before_root", "subtask_stalled", "key_before_root", "index_stalled", "claim_transient", "recover_manual", "recover_long", "recover_queue", "recover_claim", "recover_submitted", "recover_processing", "recover_late", "recover_missing", "recover_done", "recover_revoked", "target_missing", "target_unhealthy", "delete_rollback", "question_auto", "question_regenerate_preview", "delete_all_preview", "delete_preview", "question_preview", "delete_write", "question_write", "question_complete", "clear_preview", "copy_preview", "copy_claim", "copy_write", "bounded", "success", "disabled", "disabled_write", "moved", "description", "auto_summary", "quota", "filename", "storage", "save_unknown", "tag", "tag_write", "auto_before", "auto_after", "auto_rollback", "auto_mixed", "auto_clear_write", "storage_update", "revoked", "empty", "edited", "version", "owner", "late", "failed", "updated", "unchanged", "cross_repo", "key_wait", "key_revoked", "key_valid", "key_scoped", "index_pending", "missing_index"} {
+	for _, scenario := range []string{"disable_confirm", "disable_reselected", "disable_revoked", "disable_retry", "disable_rebuild", "disable_restore_failed", "disable_restore", "disable_changed", "disable_rename_failed", "third_generation", "third_paused", "third_mixed", "third_mixed_failed", "third_mixed_queries", "third_queries", "third_limit", "second_engine", "second_no_history", "second_multi", "second_busy", "second_key", "second_write_key", "second_unstarted", "second_root_key", "second_chain", "second_chain_revoke", "second_completion", "repreview_update", "repreview_update_changed", "retry_snapshot", "retry_enqueue", "retry_busy", "retry_busy_after", "retry_repreview", "retry_repreview_changed", "retry_repreview_edit", "retry_repreview_revoked", "target_snapshot", "target_moved", "target_changed", "target_modified_binding", "target_busy", "retry_update", "retry_edit", "retry_role", "retry_stale", "retry_edited_after", "edit_before_root", "subtask_stalled", "key_before_root", "index_stalled", "claim_transient", "recover_manual", "recover_long", "recover_queue", "recover_claim", "recover_transient", "recover_unstarted", "recover_legacy", "recover_tampered", "recover_submitted", "recover_processing", "recover_late", "recover_missing", "recover_done", "recover_revoked", "target_missing", "target_unhealthy", "delete_rollback", "question_auto", "question_regenerate_preview", "delete_all_preview", "delete_preview", "question_preview", "delete_write", "question_write", "question_complete", "clear_preview", "copy_preview", "copy_claim", "copy_write", "bounded", "success", "disabled", "disabled_write", "moved", "description", "auto_summary", "quota", "filename", "storage", "save_unknown", "tag", "tag_write", "auto_before", "auto_after", "auto_rollback", "auto_mixed", "auto_clear_write", "storage_update", "revoked", "empty", "edited", "version", "owner", "late", "failed", "updated", "unchanged", "cross_repo", "key_wait", "key_revoked", "key_valid", "key_scoped", "index_pending", "missing_index"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, ctx := memberPreviewFixture(t)
 			db := f.db
@@ -554,13 +565,27 @@ func TestGitPublishQueue(t *testing.T) {
 					other.Path = "z.md"
 					cache.entries = slices.Insert(cache.entries, 1, other)
 				}
-				if scenario == "second_root_key" {
+				if scenario == "second_root_key" || scenario == "second_unstarted" {
 					cache.body = "changed"
 					cache.entries[0] = gitrepo.Entry{Path: "a.md", BlobID: cache.head, Size: int64(len(cache.body)), FileHash: fmt.Sprintf("%x", md5.Sum([]byte(cache.body)))}
 					require.NoError(t, db.Exec(`INSERT INTO tenant_api_keys(id,tenant_id,name,key_hash,full_access) VALUES(8,1,'second','synthetic2',true)`).Error)
 					ctx = types.WithTenantAPIKeyScope(ctx, types.TenantAPIKeyScope{KeyID: 8, FullAccess: true})
 					second := publish()
 					require.Equal(t, expired.ID, second.Changes[0].RecoveryTaskID)
+					if scenario == "second_unstarted" {
+						process()
+						r := view(second.ID).Results[0]
+						require.Equal(t, "processing", r.Status)
+						storage.body = cache.body
+						require.NoError(t, db.Exec("DELETE FROM knowledge_processing_spans WHERE knowledge_id=?", r.KnowledgeID).Error)
+						require.NoError(t, db.Exec("UPDATE knowledges SET updated_at=created_at WHERE id=?", r.KnowledgeID).Error)
+						require.NoError(t, db.Exec("UPDATE git_publish_results SET attempt=0,status='submitted' WHERE task_id=?", r.TaskID).Error)
+						require.NoError(t, db.Exec("DELETE FROM git_publish_attempts WHERE task_id=? AND status='processing'", r.TaskID).Error)
+						process()
+						require.Equal(t, "processing", view(second.ID).Results[0].Status)
+						require.Len(t, h.tasks.payloads, 3)
+						return
+					}
 					require.NoError(t, db.Exec(`CREATE TRIGGER revoke_old_before_root AFTER UPDATE OF status ON git_publish_results WHEN NEW.status='submitted' BEGIN UPDATE tenant_api_keys SET revoked_at=CURRENT_TIMESTAMP WHERE id=7; END`).Error)
 					process()
 					r := view(second.ID).Results[0]
@@ -846,50 +871,97 @@ func TestGitPublishQueue(t *testing.T) {
 					require.NoError(t, db.Exec("UPDATE git_publish_results SET status='submitted'").Error)
 					require.NoError(t, db.Exec("DELETE FROM git_publish_attempts WHERE status='processing'").Error)
 				}
-				if scenario == "recover_manual" {
+				if scenario == "recover_transient" || scenario == "recover_unstarted" || scenario == "recover_legacy" || scenario == "recover_tampered" {
+					require.NoError(t, db.Exec("UPDATE knowledges SET updated_at=created_at").Error)
+					storage.body = cache.body
+					if scenario == "recover_transient" {
+						storage.transient = true
+					}
+					if scenario == "recover_tampered" {
+						storage.body = "wrong"
+					}
 					require.NoError(t, db.Exec("UPDATE git_publish_results SET attempt=0").Error)
 					require.NoError(t, db.Exec("DELETE FROM knowledge_processing_spans").Error)
-					_, n, err := native.tracker().OpenAttempt(ctx, id, "")
+					if scenario == "recover_legacy" {
+						require.NoError(t, db.Exec("UPDATE knowledges SET created_at='2026-01-01 00:00:00.000001', updated_at='2026-01-01 00:00:00.000002'").Error)
+						require.NoError(t, db.Exec("UPDATE git_publish_attempts SET recorded_at='2026-01-01 00:00:00.000003'").Error)
+						require.NoError(t, db.Exec("UPDATE git_publish_results SET status='uncertain',reason='completion_unverified'").Error)
+						require.NoError(t, db.Exec("UPDATE git_preview_tasks SET status='partial'").Error)
+						view, err := s.GetGitTask(ctx, f.ds.ID, v.PreviewID, 1, 10)
+						require.NoError(t, err)
+						require.True(t, view.Results[0].Retryable)
+						_, err = s.RetryGit(ctx, f.ds.ID, v.PreviewID, 0, view.Generation)
+						require.NoError(t, err)
+						_, err = s.RetryGit(ctx, f.ds.ID, v.PreviewID, 0, view.Generation)
+						require.Error(t, err)
+						require.Len(t, q, 1)
+						require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+					} else {
+						require.NoError(t, db.Exec("UPDATE git_preview_tasks SET status='running'").Error)
+						require.NoError(t, db.Exec("UPDATE git_recovery SET lease_until='2000-01-01 00:00:00'").Error)
+						require.NoError(t, s.RecoverGitPublications(ctx))
+						require.Len(t, q, 1)
+						require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+					}
+					require.NoError(t, s.ProcessGitPublication(t.Context(), old))
+					view, err := s.GetGitTask(ctx, f.ds.ID, v.PreviewID, 1, 10)
 					require.NoError(t, err)
-					require.Equal(t, 1, n)
-				}
-				if scenario == "recover_late" {
-					require.NoError(t, db.Exec("UPDATE knowledge_processing_spans SET attempt=2").Error)
-				}
-				if scenario == "recover_missing" {
-					require.NoError(t, db.Exec("DELETE FROM knowledge_processing_spans").Error)
-				}
-				if scenario == "recover_revoked" {
-					require.NoError(t, db.Exec("UPDATE users SET is_active=false").Error)
-				}
-				require.NoError(t, db.Exec("UPDATE git_preview_tasks SET status='running'").Error)
-				require.NoError(t, db.Exec("UPDATE git_recovery SET lease_until='2000-01-01 00:00:00'").Error)
-				require.NoError(t, s.RecoverGitPublications(ctx))
-				require.Len(t, q, 1)
-				require.NoError(t, s.ProcessGitPublication(t.Context(), old))
-				require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
-				require.Equal(t, 1, cache.reads)
-				var state string
-				require.NoError(t, db.Table("git_publish_results").Select("status").Row().Scan(&state))
-				if scenario == "recover_manual" || scenario == "recover_late" || scenario == "recover_missing" {
-					require.Equal(t, "uncertain", state)
-					require.Empty(t, q)
-					return
-				}
-				if scenario == "recover_revoked" {
-					require.Equal(t, "processing", state)
-					require.Empty(t, q)
-					require.NoError(t, db.Exec("UPDATE git_recovery SET lease_until='2000-01-01 00:00:00'").Error)
-					require.NoError(t, s.RecoverGitPublications(ctx))
-					require.Empty(t, q)
-					require.NoError(t, db.Exec("UPDATE users SET is_active=true").Error)
+					require.Equal(t, id, view.Results[0].KnowledgeID)
+					require.Equal(t, 1, h.store.saved)
+					if scenario == "recover_tampered" {
+						require.Equal(t, "uncertain", view.Results[0].Status)
+						require.Empty(t, q)
+						return
+					}
+					require.Equal(t, "processing", view.Results[0].Status)
+					require.Equal(t, 1, view.Results[0].Attempt)
+					require.Len(t, q, 1)
+				} else {
+					if scenario == "recover_manual" {
+						require.NoError(t, db.Exec("UPDATE git_publish_results SET attempt=0").Error)
+						require.NoError(t, db.Exec("DELETE FROM knowledge_processing_spans").Error)
+						_, n, err := native.tracker().OpenAttempt(ctx, id, "")
+						require.NoError(t, err)
+						require.Equal(t, 1, n)
+					}
+					if scenario == "recover_late" {
+						require.NoError(t, db.Exec("UPDATE knowledge_processing_spans SET attempt=2").Error)
+					}
+					if scenario == "recover_missing" {
+						require.NoError(t, db.Exec("DELETE FROM knowledge_processing_spans").Error)
+					}
+					if scenario == "recover_revoked" {
+						require.NoError(t, db.Exec("UPDATE users SET is_active=false").Error)
+					}
+					require.NoError(t, db.Exec("UPDATE git_preview_tasks SET status='running'").Error)
 					require.NoError(t, db.Exec("UPDATE git_recovery SET lease_until='2000-01-01 00:00:00'").Error)
 					require.NoError(t, s.RecoverGitPublications(ctx))
 					require.Len(t, q, 1)
+					require.NoError(t, s.ProcessGitPublication(t.Context(), old))
 					require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
 					require.Equal(t, 1, cache.reads)
+					var state string
+					require.NoError(t, db.Table("git_publish_results").Select("status").Row().Scan(&state))
+					if scenario == "recover_manual" || scenario == "recover_late" || scenario == "recover_missing" {
+						require.Equal(t, "uncertain", state)
+						require.Empty(t, q)
+						return
+					}
+					if scenario == "recover_revoked" {
+						require.Equal(t, "processing", state)
+						require.Empty(t, q)
+						require.NoError(t, db.Exec("UPDATE git_recovery SET lease_until='2000-01-01 00:00:00'").Error)
+						require.NoError(t, s.RecoverGitPublications(ctx))
+						require.Empty(t, q)
+						require.NoError(t, db.Exec("UPDATE users SET is_active=true").Error)
+						require.NoError(t, db.Exec("UPDATE git_recovery SET lease_until='2000-01-01 00:00:00'").Error)
+						require.NoError(t, s.RecoverGitPublications(ctx))
+						require.Len(t, q, 1)
+						require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+						require.Equal(t, 1, cache.reads)
+					}
+					require.Len(t, q, 1)
 				}
-				require.Len(t, q, 1)
 			}
 			require.Contains(t, v.Results[0].SourceURL, "/src/commit/"+previewBlob+"/a.md")
 			require.NoError(t, db.Exec("UPDATE knowledges SET parse_status='completed',enable_status='enabled'").Error)

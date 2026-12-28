@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"crypto/md5"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/url"
 	"path"
@@ -211,6 +213,9 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 		Metadata:         metadataJSON,
 	}
 
+	if knowledge.Channel == types.ConnectorTypeGitRepo {
+		knowledge.UpdatedAt = knowledge.CreatedAt
+	}
 	if processOverrides != nil {
 		if err := knowledge.SetProcessOverrides(processOverrides); err != nil {
 			logger.Errorf(ctx, "Failed to set process overrides: %v", err)
@@ -249,29 +254,7 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 
 	// Enqueue document processing task to Asynq
 	logger.Info(ctx, "Enqueuing document processing task to Asynq")
-	enableMultimodelValue := eff.EnableMultimodel
-
-	enableQuestionGeneration := eff.QuestionGenerationConfig.Enabled
-	questionCount := eff.QuestionGenerationConfig.QuestionCount
-	if questionCount <= 0 {
-		questionCount = 3
-	}
-
-	lang := types.LanguageFromContextOrDefault(ctx)
-	taskPayload := types.DocumentProcessPayload{
-		TenantID:                 tenantID,
-		KnowledgeID:              knowledge.ID,
-		KnowledgeBaseID:          kbID,
-		FilePath:                 filePath,
-		FileName:                 safeFilename,
-		FileType:                 getFileType(safeFilename),
-		EnableMultimodel:         enableMultimodelValue,
-		EnableQuestionGeneration: enableQuestionGeneration,
-		QuestionCount:            questionCount,
-		Language:                 lang,
-	}
-
-	langfuse.InjectTracing(ctx, &taskPayload)
+	taskPayload := fileProcessPayload(ctx, knowledge, eff)
 	payloadBytes, err := s.marshalDocumentTask(ctx, knowledge, &taskPayload)
 	ctx = withAttempt(ctx, taskPayload.Attempt)
 	if err != nil {
@@ -1580,5 +1563,86 @@ func (s *knowledgeService) triggerManualProcessing(ctx context.Context,
 			logger.Warnf(newCtx, "manual processing for knowledge %s: %v", knowledge.ID, err)
 		}
 	}()
+	return nil
+}
+
+func fileProcessPayload(ctx context.Context, k *types.Knowledge, eff types.EffectiveProcessConfig) types.DocumentProcessPayload {
+	enableMultimodelValue := eff.EnableMultimodel
+
+	enableQuestionGeneration := eff.QuestionGenerationConfig.Enabled
+	questionCount := eff.QuestionGenerationConfig.QuestionCount
+	if questionCount <= 0 {
+		questionCount = 3
+	}
+
+	lang := types.LanguageFromContextOrDefault(ctx)
+	taskPayload := types.DocumentProcessPayload{
+		TenantID:                 k.TenantID,
+		KnowledgeID:              k.ID,
+		KnowledgeBaseID:          k.KnowledgeBaseID,
+		FilePath:                 k.FilePath,
+		FileName:                 k.FileName,
+		FileType:                 getFileType(k.FileName),
+		EnableMultimodel:         enableMultimodelValue,
+		EnableQuestionGeneration: enableQuestionGeneration,
+		QuestionCount:            questionCount,
+		Language:                 lang,
+	}
+
+	langfuse.InjectTracing(ctx, &taskPayload)
+	return taskPayload
+}
+
+func (s *knowledgeService) resumeGitFile(ctx context.Context, kb *types.KnowledgeBase, id string) error {
+	k, err := s.repo.GetKnowledgeByID(ctx, kb.TenantID, id)
+	if err != nil && !errors.Is(err, repository.ErrKnowledgeNotFound) && ctx.Err() == nil {
+		k, err = s.repo.GetKnowledgeByID(ctx, kb.TenantID, id)
+	}
+	if err != nil {
+		return types.ErrGitClaimInvalid
+	}
+	if k.KnowledgeBaseID != kb.ID || k.Channel != types.ConnectorTypeGitRepo || k.ParseStatus != "pending" || k.EnableStatus != "disabled" || k.FileSize < 0 || k.FileSize > secutils.GetMaxFileSize() || k.FileType != getFileType(k.FileName) || k.EmbeddingModelID != kb.EmbeddingModelID {
+		return types.ErrGitClaimInvalid
+	}
+	eff, err := resolveFileImportProcessConfig(ctx, kb, k.FileType, nil)
+	if err != nil {
+		return types.ErrGitClaimInvalid
+	}
+	store := s.resolveFileServiceForPath(ctx, kb, k.FilePath)
+	err = verifyStoredGitFile(ctx, store, k)
+	if err != nil && !errors.Is(err, types.ErrGitClaimInvalid) && ctx.Err() == nil {
+		err = verifyStoredGitFile(ctx, store, k)
+	}
+	if err != nil {
+		return types.ErrGitClaimInvalid
+	}
+	payload := fileProcessPayload(ctx, k, eff)
+	data, err := s.marshalDocumentTask(ctx, k, &payload)
+	if err != nil && payload.Attempt == 0 {
+		return err
+	}
+	if err == nil {
+		_, err = s.task.Enqueue(asynq.NewTask(types.TypeDocumentProcess, data, documentProcessTaskOptions(s.config, asynq.MaxRetry(3))...))
+	}
+	if err != nil {
+		s.markKnowledgeEnqueueFailed(withAttempt(ctx, payload.Attempt), k)
+	}
+	return nil
+}
+
+func verifyStoredGitFile(ctx context.Context, store interfaces.FileService, k *types.Knowledge) error {
+	f, err := store.GetFile(ctx, k.FilePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	hash := md5.New()
+	n, err := io.Copy(hash, io.LimitReader(f, k.FileSize+1))
+	if err != nil {
+		return err
+	}
+	if n != k.FileSize || fmt.Sprintf("%x", hash.Sum(nil)) != k.FileHash {
+		return types.ErrGitClaimInvalid
+	}
 	return nil
 }
