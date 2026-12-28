@@ -149,6 +149,18 @@ def rank_metrics(ranks):
             'MRR@3': round(sum(1/i for i in ranks if i) / len(ranks), 6)}
 
 
+def compare_g07_rows(manual, git):
+    require(manual['qid'] == git['qid'] and manual['candidate_count'] == git['candidate_count'],
+            git['qid'] + ' 题号或实际候选数量不一致')
+    changes = {'source_changes': [], 'content_changes': []}
+    for i in range(max(len(manual['hits']), len(git['hits']))):
+        for kind, field in [('source_changes', 'doc_key'), ('content_changes', 'sha256')]:
+            if (i >= len(manual['hits']) or i >= len(git['hits'])
+                    or manual['hits'][i][field] != git['hits'][i][field]):
+                changes[kind].append(i + 1)
+    return dict(qid=git['qid'], manual=manual['rank'], git=git['rank'], changed=any(changes.values()), **changes)
+
+
 def run_g07(args):
     targets, side, key, qs, options, fingerprint, old, report, base = g07_inputs(args)
     target = targets[side]
@@ -160,9 +172,7 @@ def run_g07(args):
                   metrics=rank_metrics([x['rank'] for x in rows]), applied=sum(x['applied'] for x in rows),
                   keyword_metrics=rank_metrics([x['keyword_rank'] for x in rows]), rows=rows)
     if old:
-        result['comparison'] = [dict(qid=x['qid'], manual=y['rank'], git=x['rank'],
-                                     changed=[h['sha256'] for h in x['hits']] != [h['sha256'] for h in y['hits']])
-                                for x, y in zip(rows, old)]
+        result['comparison'] = [compare_g07_rows(y, x) for x, y in zip(rows, old)]
     for path in ([report] if old else [report, base]):
         with path.open('x', encoding='utf-8') as out:
             json.dump(result, out, indent=2, allow_nan=False)

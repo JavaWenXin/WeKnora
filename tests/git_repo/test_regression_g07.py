@@ -173,3 +173,31 @@ class G07(unittest.TestCase):
         with patch.object(r, 'g07_request', create=True, return_value=self.response(True)):
             self.invoke(True)
         self.assertEqual(len(json.loads((self.p / 'b').read_text())['comparison']), 32)
+
+    def test_candidate_drift(self):
+        with patch.object(r, 'g07_request', return_value=self.response(True)):
+            self.invoke()
+        self.env['WEKNORA_KB'] = self.t['git']['kb']
+        response = self.response(True)
+        response['meta']['rerank']['candidate_count'] = 31
+        with patch.object(r, 'g07_request', return_value=response):
+            self.reject(True)
+        self.assertFalse((self.p / 'b').exists())
+
+    def test_same_summary_different_source(self):
+        text = '# Summary\n合成测试资料。'
+        for side in ('manual', 'git'):
+            for doc in self.t[side]['docs'].values():
+                doc['chunks']['summary-' + doc['key']] = digest(text.encode())
+        for side, index in [('manual', 0), ('git', 1)]:
+            target = self.t[side]
+            self.env['WEKNORA_KB'] = target['kb']
+            kid, doc = list(target['docs'].items())[index]
+            response = self.response(True)
+            response['data'].append(dict(response['data'][0], id='summary-' + doc['key'], knowledge_id=kid, content=text))
+            with patch.object(r, 'g07_request', return_value=response):
+                self.invoke(side == 'git')
+        row = json.loads((self.p / 'b').read_bytes())['comparison'][0]
+        self.assertTrue(row['changed'])
+        self.assertEqual(row['source_changes'], [2])
+        self.assertEqual(row['content_changes'], [])

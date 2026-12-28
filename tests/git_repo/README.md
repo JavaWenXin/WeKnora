@@ -21,3 +21,5 @@ WEKNORA_KB="$KB_B" python3 -I regression.py --suite fixtures/queries.json --mani
 ```
 
 按返回顺序保留前三名，关键词与逻辑来源同时匹配才计入排名。`candidate_count` 记录实际重排候选数。逐题复核排名下降、错误来源和分块变化。退出成功表示请求及校验完成，发布前仍需解释每项退化。
+
+比较前逐题核对实际候选数，不同则退出。`source_changes` 和 `content_changes` 分别列出逻辑文档和正文哈希变化的名次，任一列表非空时 `changed` 为真。纯分数差异请查两份逐题报告。见 [G07 合成样本对照结果](results-2026-12-28.md)。
