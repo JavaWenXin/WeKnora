@@ -51,14 +51,16 @@ func (r *entityKnowledgeRepo) GetKnowledgeBatchByIDOnly(_ context.Context, ids [
 func TestSearchEntityResolvesSharedChunksWithinScope(t *testing.T) {
 	plugin := &PluginSearchEntity{
 		graphRepo: &entityGraphRepo{graph: &types.GraphData{Node: []*types.GraphNode{
-			{Name: "Docker", Chunks: []string{"shared", "outside", "orphan"}},
+			{Name: "Docker", Chunks: []string{"shared", "outside", "orphan", "disabled"}},
 		}}},
 		chunkRepo: &expandChunkRepo{chunks: map[string]*types.Chunk{
-			"shared":  entityChunk("shared", 2, "kb-shared", "doc"),
-			"outside": entityChunk("outside", 3, "kb-other", "doc-x"),
-			"orphan":  entityChunk("orphan", 2, "kb-shared", "gone"),
+			"shared":   entityChunk("shared", 2, "kb-shared", "doc"),
+			"outside":  entityChunk("outside", 3, "kb-other", "doc-x"),
+			"disabled": entityChunk("disabled", 2, "kb-shared", "off"),
+			"orphan":   entityChunk("orphan", 2, "kb-shared", "gone"),
 		}},
 		knowledgeRepo: &entityKnowledgeRepo{knowledge: map[string]*types.Knowledge{
+			"off":   {ID: "off", KnowledgeBaseID: "kb-shared", Channel: types.ConnectorTypeGitRepo, EnableStatus: "disabled"},
 			"doc":   {ID: "doc", KnowledgeBaseID: "kb-shared", Title: "Shared doc"},
 			"doc-x": {ID: "doc-x", KnowledgeBaseID: "kb-other", Title: "Other"},
 		}},

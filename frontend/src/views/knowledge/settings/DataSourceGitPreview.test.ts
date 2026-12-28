@@ -32,6 +32,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
     ['weknora_tenant', JSON.stringify({ id: settings?.tenantId ?? 1 })],
     ['weknora_memberships', JSON.stringify([{ tenant_id: settings?.tenantId ?? 1, role: 'admin' }])],
   ])
+  const activeUser = ref(settings?.userId ?? 'u')
   const window = new EventTarget()
   function changeStorage(key: string | null, value: string | null, notify = true) {
     if (!key) storage.clear()
@@ -46,7 +47,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
     '@/stores/auth': { useAuthStore: () => ({
       token: 'active',
       hasRole: () => settings?.admin ?? true,
-      get currentUserId() { return settings?.userId ?? 'u' },
+      get currentUserId() { return settings?.userId ?? activeUser.value },
       get effectiveTenantId() { return settings?.tenantId ?? 1 },
     }) },
     '@/utils/assistantDataChange': { useAssistantDataChange: () => {} },
@@ -55,7 +56,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
     'tdesign-vue-next': { MessagePlugin: { info: () => {} } },
   }
   const globals = {
-    atob, require: (key: string) => key.endsWith('.vue') ? key : dependencies[key],
+    TextEncoder, atob, require: (key: string) => key.endsWith('.vue') ? key : dependencies[key],
     setTimeout, clearTimeout, Date, URL, console, window, localStorage: { getItem: (key: string) => storage.get(key) ?? null },
   }
   const session = ts.transpileModule(readFileSync(new URL('./useGitSession.ts', import.meta.url), 'utf8'), {
@@ -90,7 +91,9 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
   const control = (tag: string, index = 0) => flatten(root).filter(el => el.tag === tag)[index]?.props
   const edit = (value: string, index = 0) => control('t-textarea', index)['onUpdate:modelValue'](value)
   const click = (index = 0) => control('t-button', index).onClick()
-  return { changeStorage, source, control, edit, click, text: () => flatten(root).map(el => el.text).join(' ') }
+  const button = (key: string) => flatten(root).find(el => el.tag === 't-button' &&
+    flatten(el).some(child => child.text === `datasource.gitRepo.${key}`))?.props
+  return { activeUser, button, changeStorage, source, control, edit, click, text: () => flatten(root).map(el => el.text).join(' ') }
 }
 
 test('edited rules invalidate the earlier request even when it finishes last', async t => {
@@ -163,7 +166,7 @@ const removal = () => ({ ...preview('p'), counts: { ...preview('p').counts, pend
 test('pending disable requires separate consent, guards duplicate clicks and shows only the pending task', async t => {
   const task = deferred<unknown>()
   const calls: unknown[][] = []
-  const ui = mount(t, { previewGit: removal, confirmGit: (...args: unknown[]) => { calls.push(args); return task.promise } })
+  const ui = mount(t, { previewGit: removal, confirmGit: (...args: unknown[]) => { calls.push(args.slice(0, 4)); return task.promise } })
   ui.edit('docs/**')
   await ui.click()
   await nextTick()
@@ -233,7 +236,7 @@ for (const status of [403, 404, 409]) {
   test(`HTTP ${status} on confirmation invalidates the snapshot`, async t => {
     const calls: unknown[][] = []
     const ui = mount(t, { previewGit: () => preview('p'), confirmGit: (...args: unknown[]) => {
-      calls.push(args)
+      calls.push(args.slice(0, 4))
       throw { $httpStatus: status, error: status === 409 ? 'git_preview_invalid' : 'git_preview_not_found' }
     } })
     ui.edit('**')
@@ -273,90 +276,61 @@ function largePreview() {
   }
 }
 
-test('a lost confirmation response remains retryable after paging a consumed preview', async t => {
-  const calls: unknown[][] = []
-  const create = t.mock.fn(largePreview)
-  const ui = mount(t, {
-    previewGit: create,
-    getGitPreview: () => ({
-      ...largePreview(), page: 2, confirmable: false,
-      changes: [{ path: 'last.md', kind: 'pending_disable', reason: 'outside_selection' }],
-    }),
-    confirmGit: (...args: unknown[]) => {
-      calls.push(args)
-      if (calls.length === 1) throw { message: 'network error' }
-      return { id: 'original-task', preview_id: 'p', status: 'pending', confirm_removal: true }
-    },
-  })
-  ui.edit('**')
-  await ui.click()
-  await nextTick()
-  ui.control('t-checkbox')['onUpdate:modelValue'](true)
-  await ui.click(1)
-  await nextTick()
-  await ui.control('t-pagination').onCurrentChange(2)
-  await nextTick()
-  assert.match(ui.text(), /last\.md/)
-  assert.equal(ui.control('t-button', 1).disabled, false)
-  assert.match(ui.text(), /confirmationUnknown/)
-  assert.doesNotMatch(ui.text(), /invalidPreview/)
-  assert.equal(ui.control('t-button').disabled, true)
-  await ui.click(1)
-  await nextTick()
-  assert.deepEqual(calls, [['s', 'p', true, true], ['s', 'p', true, true]])
-  assert.equal(create.mock.callCount(), 1)
-  assert.match(ui.text(), /original-task/)
-  assert.doesNotMatch(ui.text(), /confirmationUnknown/)
-  assert.equal(ui.control('t-button', 1), undefined)
-})
-
-test('an unknown confirmation can retrieve an existing task after local expiry', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
-  const calls: unknown[][] = []
-  const ui = mount(t, {
-    previewGit: () => preview('p'),
-    confirmGit: (...args: unknown[]) => {
-      calls.push(args)
-      if (calls.length === 1) throw { $httpStatus: 504 }
-      return { id: 'recovered-task', preview_id: 'p', status: 'pending' }
-    },
-  })
-  ui.edit('**')
-  await ui.click()
-  await nextTick()
-  await ui.click(1)
-  t.mock.timers.tick(900001)
-  await nextTick()
-  assert.match(ui.text(), /retryConfirmation/)
-  assert.equal(ui.control('t-button', 1).disabled, false)
-  await ui.click(1)
-  await nextTick()
-  assert.deepEqual(calls, [['s', 'p', false, true], ['s', 'p', false, true]])
-  assert.match(ui.text(), /recovered-task/)
-})
-
-for (const change of ['rules', 'source']) {
-  test(`changing ${change} clears a confirmation with unknown outcome`, async t => {
-    const calls: unknown[][] = []
+for (const disable of [false, true]) {
+  test(`unknown ${disable ? 'disable' : 'publish'} outcome only reads the original task, even after expiry`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+    const write = t.mock.fn(async () => { throw { $httpStatus: 504 } })
+    let reads = 0
+    const getGitTask = t.mock.fn(async () => {
+      if (++reads === 1) throw { $httpStatus: 503 }
+      return { ...taskPage('completed'), id: 'recovered-task' }
+    })
     const ui = mount(t, {
-      previewGit: () => preview('p'),
-      confirmGit: (...args: unknown[]) => { calls.push(args); throw { message: 'timeout' } },
+      previewGit: () => disable ? candidates(1) : largePreview(),
+      getGitTask, disableGit: write, confirmGit: write,
     })
     ui.edit('**')
     await ui.click()
     await nextTick()
-    await ui.click(1)
+    ui.control('t-checkbox')['onUpdate:modelValue'](true)
     await nextTick()
+    if (disable) {
+      ui.button('reviewDisable').onClick()
+      await nextTick()
+    }
+    await ui.button(disable ? 'confirmDisable' : 'confirm').onClick()
+    await flush()
+    assert.equal(reads, 1)
     assert.match(ui.text(), /confirmationUnknown/)
-    if (change === 'rules') ui.edit('docs/**')
-    else ui.source.value = 'other'
+    ui.edit('other/**')
+    t.mock.timers.tick(900001)
     await nextTick()
-    assert.doesNotMatch(ui.text(), /confirmationUnknown|retryConfirmation|sha-p/)
-    assert.equal(ui.control('t-button', 1), undefined)
-    assert.deepEqual(calls, [['s', 'p', false, true]])
+    assert.equal(ui.control('t-button').disabled, true)
+    await ui.button('reloadTask').onClick()
+    await flush()
+    assert.equal(write.mock.callCount(), 1)
+    assert.equal(reads, 2)
+    for (const call of getGitTask.mock.calls) assert.deepEqual([...call.arguments], ['s', 'p', 1])
+    assert.match(ui.text(), /recovered-task/)
+    assert.doesNotMatch(ui.text(), /confirmationUnknown/)
   })
 }
 
+test('changing source discards a delayed verification of an unknown confirmation', async t => {
+  const read = deferred<unknown>()
+  const ui = mount(t, { previewGit: () => preview('p'), confirmGit: () => { throw { $httpStatus: 502 } },
+    getGitTask: () => read.promise })
+  ui.edit('**')
+  await ui.click()
+  await nextTick()
+  ui.click(1)
+  await flush()
+  ui.source.value = 'other'
+  await nextTick()
+  read.resolve(taskPage('completed'))
+  await flush()
+  assert.doesNotMatch(ui.text(), /task-id|confirmationUnknown|sha-p/)
+})
 
 test('blank rule entries block preview and an empty exclude list is optional', async t => {
   const calls: string[][] = []
@@ -385,13 +359,13 @@ test('only a manual name conflict allows separate creation and requires a new ex
   const confirmations: unknown[][] = []
   const ui = mount(t, {
     previewGit: (...args: unknown[]) => {
-      previews.push(args)
+      previews.push(args.slice(0, 4))
       return previews.length === 1 ? { ...preview('p'), changes: [
         { path: 'a.md', kind: 'conflict', reason: 'manual_name' },
         { path: 'b.md', kind: 'conflict', reason: 'manual_copy' },
       ] } : { ...preview('new'), changes: [{ path: 'a.md', kind: 'added', create_separate: true }] }
     },
-    confirmGit: (...args: unknown[]) => { confirmations.push(args); return { id: 'old', preview_id: 'new', status: 'pending' } },
+    confirmGit: (...args: unknown[]) => { confirmations.push(args.slice(0, 4)); return { id: 'old', preview_id: 'new', status: 'pending' } },
   })
   ui.edit('**')
   await ui.click()
@@ -505,9 +479,12 @@ test('Git publication states and decisions have labels in all six locales', asyn
     const { default: messages } = await import(`../../../i18n/locales/${locale}/datasource.ts`)
     const labels = messages.datasource.gitRepo
     for (const key of ['queued', 'running', 'processing', 'submitted', 'completed', 'partial', 'taskFailed', 'uncertain',
+      'restore', 'restoreUpdated', 'restore_conflict', 'verification_failed', 'disabled', 'restored', 'disableBlocked',
+      'disableSelection', 'reviewDisable', 'disableWarning', 'backToSelection', 'confirmDisable', 'disableReselect',
       'manual_copy', 'manual_name', 'existing_source', 'publication_in_progress', 'createSeparate', 'separateSelected',
       'knowledge_base_invalid', 'result_not_saved', 'pageCounts', 'source', 'reloadTask', 'previousFailedTask', 'latestTask', 'retryFile', 'retryUnknown', 'retrievalInterrupted', 'lastSuccess', 'documentId', 'taskCompleted']) assert.ok(labels[key], `${locale} ${key}`)
-    assert.match(labels.confirmRemoval, /\{count\}/)
+    for (const key of ['disableTooLarge', 'previewTooLarge']) assert.match(labels[key], /128 KiB/)
+    for (const key of ['confirmRemoval', 'disableSelection', 'disableWarning']) assert.match(labels[key], /\{count\}/)
   }
 })
 
@@ -702,14 +679,8 @@ for (const lost of [false, true]) {
     confirmation.resolve()
     await pending
     await flush()
-    if (lost) {
-      assert.match(ui.text(), /retryConfirmation/)
-      assert.match(ui.text(), /task-A/)
-      await ui.click(1)
-      await flush()
-    }
-    assert.equal(calls.length, lost ? 2 : 1)
-    for (const args of calls) assert.deepEqual(args, ['s', 'B', true, true])
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].slice(0, 4), ['s', 'B', true, true])
     assert.match(ui.text(), /task-B/)
     assert.doesNotMatch(ui.text(), /task-A/)
     assert.equal(ui.control('t-textarea').disabled, false)
@@ -894,4 +865,218 @@ test('an unknown POST result can only be verified on the original page', async t
   await flush()
   assert.deepEqual([...reload.mock.calls[0].arguments], ['s', 'p', 2])
   assert.match(ui.text(), /taskCompleted/)
+})
+
+function candidates(page: number) {
+  return { ...preview('p'), can_disable: true, confirmable: false, zero_matches: true, page, total: 3,
+    counts: { ...preview('p').counts, added: 0, pending_disable: 3 },
+    changes: [{ path: `old-${page}.md`, kind: 'pending_disable', reason: 'outside_selection', binding_version: 4 }] }
+}
+
+test('rename on a later page requires publishing and a fresh preview before selecting old paths', async t => {
+  let ready = false
+  const ui = mount(t, { previewGit: () => ready ? candidates(1) : { ...candidates(1), can_disable: false,
+    zero_matches: false, confirmable: true, counts: { ...candidates(1).counts, added: 1, pending_disable: 2 } } })
+  ui.edit('docs/**')
+  await ui.click()
+  await nextTick()
+  assert.match(ui.text(), /disableBlocked/)
+  assert.equal(ui.button('reviewDisable'), undefined)
+  ready = true
+  await ui.click()
+  await nextTick()
+  assert.equal(ui.button('reviewDisable').disabled, true)
+  assert.equal(ui.control('t-checkbox').modelValue, false)
+  ui.control('t-checkbox')['onUpdate:modelValue'](true)
+  await nextTick()
+  assert.equal(ui.button('reviewDisable').disabled, false)
+  ui.changeStorage('weknora_selected_tenant_id', '2')
+  ui.changeStorage('weknora_selected_tenant_id', null)
+  await nextTick()
+  assert.doesNotMatch(ui.text(), /old-1|reviewDisable/)
+})
+
+test('zero matches requires explicit review of paths across pages and only one guarded disable request', async t => {
+  const writes: string[][] = []
+  const commit = deferred<unknown>()
+  let valid!: () => boolean
+  const ui = mount(t, {
+    previewGit: () => candidates(1), getGitPreview: (_s: string, _p: string, page: number) => candidates(page),
+    disableGit: (s: string, p: string, paths: string[], guard: () => boolean) => {
+      valid = guard
+      writes.push([s, p, ...paths])
+      return commit.promise
+    },
+    getGitTask: () => ({ ...taskPage('completed'), results: [{ path: 'old-3.md', kind: 'pending_disable', status: 'disabled' }] }),
+  })
+  ui.edit('missing/**')
+  await ui.click()
+  await nextTick()
+  for (const [index, page] of [1, 3, 1].entries()) {
+    await ui.control('t-pagination').onCurrentChange(page)
+    await nextTick()
+    const box = ui.control('t-checkbox')
+    assert.equal(box.modelValue, index === 2)
+    box['onUpdate:modelValue'](true)
+    await nextTick()
+  }
+  ui.button('reviewDisable').onClick()
+  await nextTick()
+  assert.match(ui.text(), /old-3.md/)
+  assert.equal(writes.length, 0)
+  ui.button('confirmDisable').onClick()
+  ui.button('confirmDisable').onClick()
+  assert.deepEqual(writes, [['s', 'p', 'old-1.md', 'old-3.md']])
+  assert.equal(valid(), true)
+  commit.resolve(taskPage('queued'))
+  await flush()
+  assert.match(ui.text(), /gitRepo.disabled 1/)
+  assert.doesNotMatch(ui.text(), /confirmDisable|NaN/)
+  assert.equal(valid(), false)
+})
+
+test('restore distinguishes reusing a document from rebuilding and requires publish consent', async t => {
+  const confirmGit = t.mock.fn(() => taskPage('queued'))
+  const ui = mount(t, { previewGit: () => ({ ...preview('p'), counts: { restore: 1, updated: 1 }, changes: [
+    { kind: 'restore', reason: 'restore', path: 'same.md' }, { kind: 'updated', reason: 'restore', path: 'changed.md' },
+  ] }), confirmGit, getGitTask: () => ({ ...taskPage('completed'), results: [
+    { kind: 'restore', status: 'completed', path: 'same.md' },
+    { kind: 'updated', reason: 'restore', status: 'completed', path: 'changed.md' },
+  ] }) })
+  ui.edit('**')
+  await ui.click()
+  await nextTick()
+  assert.match(ui.text(), /same.md.*gitRepo.restore .*changed.md.*restoreUpdated/)
+  assert.equal(confirmGit.mock.callCount(), 0)
+  await ui.button('confirm').onClick()
+  await flush()
+  assert.match(ui.text(), /same.md.*restored.*changed.md.*restoreUpdated/)
+})
+
+for (const total of [1, 2]) {
+  test(`disable verification failure with ${total} file(s) respects server retry eligibility`, async t => {
+    const retryGitTask = t.mock.fn(() => taskPage('queued'))
+    const ui = mount(t, { getLatestGitTask: () => ({ ...taskPage('failed'), generation: 3, total, results: [
+      { kind: 'pending_disable', status: 'failed', reason: 'verification_failed', path: 'a.md', ordinal: 0, retryable: total === 1 },
+    ] }), retryGitTask, getGitTask: () => ({ ...taskPage('completed'), results: [
+      { kind: 'pending_disable', status: 'restored', path: 'a.md' },
+    ] }) })
+    await flush()
+    if (total === 2) {
+      assert.match(ui.text(), /disableReselect/)
+      assert.equal(ui.button('retryFile'), undefined)
+      return
+    }
+    await ui.button('retryFile').onClick()
+    await flush()
+    assert.deepEqual([...retryGitTask.mock.calls[0].arguments].slice(0, 4), ['s', 'p', 0, 3])
+    assert.match(ui.text(), /restored 1/)
+    assert.doesNotMatch(ui.text(), /NaN/)
+  })
+}
+
+test('switching between authorized administrators invalidates selection and an in-flight disable even after switching back', async t => {
+  const pending = deferred<unknown>()
+  const getGitTask = t.mock.fn()
+  let current!: () => boolean
+  const ui = mount(t, { previewGit: () => candidates(1), getGitTask,
+    disableGit: (_s: string, _p: string, _paths: string[], guard: () => boolean) => {
+      current = guard
+      return pending.promise
+    },
+  })
+  ui.edit('docs/**')
+  await ui.click()
+  await nextTick()
+  ui.control('t-checkbox')['onUpdate:modelValue'](true)
+  await nextTick()
+  ui.button('reviewDisable').onClick()
+  await nextTick()
+  const request = ui.button('confirmDisable').onClick()
+  assert.equal(current(), true)
+  for (const id of ['other', 'u']) {
+    ui.changeStorage('weknora_user', JSON.stringify({ id }), false)
+    ui.activeUser.value = id
+  }
+  assert.equal(current(), false)
+  pending.resolve(taskPage('queued'))
+  await request
+  await flush()
+  assert.equal(getGitTask.mock.callCount(), 0)
+  assert.doesNotMatch(ui.text(), /old-1|reviewDisable|task-id/)
+})
+
+test('a retry response for another preview must be verified against the failed task on the original page', async t => {
+  const getGitTask = t.mock.fn(() => taskPage('completed', 2))
+  const ui = mount(t, { getLatestGitTask: retryView, getGitTask,
+    retryGitTask: () => ({ ...taskPage('queued'), preview_id: 'other' }) })
+  await flush()
+  await ui.button('retryFile').onClick()
+  await flush()
+  assert.deepEqual([...getGitTask.mock.calls[0].arguments], ['s', 'p', 2])
+  assert.match(ui.text(), /taskCompleted/)
+})
+
+test('refresh shows the latest disable and follows failed publication and disable links back to latest', async t => {
+  const latest = t.mock.fn(() => ({ ...taskPage('completed'), preview_id: 'C', previous_failed_preview_id: 'B',
+    results: [{ path: 'latest.md', kind: 'pending_disable', status: 'disabled' }] }))
+  const ui = mount(t, { getLatestGitTask: latest, getGitTask: (_s: string, id: string) => id === 'B'
+    ? { ...taskPage('failed'), preview_id: 'B', previous_failed_preview_id: 'A',
+        results: [{ path: 'publish.md', kind: 'updated', status: 'failed', reason: 'native_failed' }] }
+    : { ...taskPage('failed'), preview_id: 'A', generation: 3, total: 1,
+        results: [{ path: 'disable.md', kind: 'pending_disable', status: 'failed', reason: 'verification_failed', ordinal: 0, retryable: true }] },
+  })
+  await flush()
+  assert.match(ui.text(), /latest.md.*gitRepo.disabled/)
+  await ui.button('previousFailedTask').onClick()
+  await flush()
+  assert.match(ui.text(), /publish.md.*native_failed/)
+  await ui.button('previousFailedTask').onClick()
+  await flush()
+  assert.match(ui.text(), /disable.md.*verification_failed.*retryFile/)
+  await ui.button('latestTask').onClick()
+  await flush()
+  assert.equal(latest.mock.callCount(), 2)
+  assert.match(ui.text(), /latest.md.*gitRepo.disabled/)
+  assert.doesNotMatch(ui.text(), /publish.md|disable.md/)
+})
+
+test('disable measures the JSON envelope, escaping and UTF-8 across pages, and unchecking removes the limit', async t => {
+  const first = '界'.repeat(43681) + 'a".md'
+  const paths = [first, 'abc.md', 'x.md']
+  assert.equal(Buffer.byteLength(JSON.stringify({ paths: paths.slice(0, 2) })), 128 * 1024)
+  const page = (n: number) => ({ ...candidates(n), changes: [{ ...candidates(n).changes[0], path: paths[n - 1] }] })
+  const ui = mount(t, { previewGit: () => page(1), getGitPreview: (_s: string, _p: string, n: number) => page(n) })
+  ui.edit('**')
+  await ui.click()
+  for (const n of [1, 2, 3]) {
+    await nextTick()
+    await ui.control('t-pagination').onCurrentChange(n)
+    await nextTick()
+    ui.control('t-checkbox')['onUpdate:modelValue'](true)
+    await nextTick()
+    assert.equal(ui.button('reviewDisable').disabled, n === 3)
+  }
+  assert.match(ui.text(), /disableTooLarge/)
+  ui.button('reviewDisable').onClick()
+  await nextTick()
+  assert.equal(ui.button('confirmDisable'), undefined)
+  ui.control('t-checkbox')['onUpdate:modelValue'](false)
+  await nextTick()
+  assert.doesNotMatch(ui.text(), /disableTooLarge/)
+  assert.equal(ui.button('reviewDisable').disabled, false)
+})
+
+test('preview blocks an oversized UTF-8 rules request before submission', async t => {
+  const previewGit = t.mock.fn(() => preview('p'))
+  const ui = mount(t, { previewGit })
+  ui.edit('界'.repeat(43691))
+  await nextTick()
+  assert.equal(ui.button('generate').disabled, true)
+  await ui.click()
+  assert.equal(previewGit.mock.callCount(), 0)
+  assert.match(ui.text(), /previewTooLarge/)
+  ui.edit('**')
+  await nextTick()
+  assert.equal(ui.button('generate').disabled, false)
 })

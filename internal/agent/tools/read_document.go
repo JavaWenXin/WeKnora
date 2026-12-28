@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Tencent/WeKnora/internal/searchutil"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 )
@@ -157,6 +158,9 @@ func (t *ReadDocumentTool) Execute(ctx context.Context, args json.RawMessage) (*
 	query := strings.TrimSpace(input.Query)
 
 	knowledge, chunk, err := t.resolveTarget(ctx, id)
+	if err == nil && searchutil.IsDisabledGitKnowledge(knowledge) {
+		err = fmt.Errorf("document %s is disabled", knowledge.ID)
+	}
 	if err != nil {
 		return &types.ToolResult{Success: false, Error: err.Error()}, err
 	}
@@ -217,12 +221,7 @@ func (t *ReadDocumentTool) resolveTarget(ctx context.Context, id string) (*types
 	}
 	knowledge, err := t.knowledgeService.GetKnowledgeByIDOnly(ctx, authorizedChunk.KnowledgeID)
 	if err != nil || knowledge == nil {
-		// The chunk is authorized; a missing parent row only costs the header.
-		knowledge = &types.Knowledge{
-			ID:              authorizedChunk.KnowledgeID,
-			TenantID:        authorizedChunk.TenantID,
-			KnowledgeBaseID: authorizedChunk.KnowledgeBaseID,
-		}
+		return nil, nil, fmt.Errorf("could not verify the document for chunk %s", id)
 	}
 	return knowledge, authorizedChunk, nil
 }

@@ -170,10 +170,6 @@ func getSearchResultFromHistory(chatManage *types.ChatManage) []*types.SearchRes
 	// Search history in reverse chronological order
 	for i := len(chatManage.History) - 1; i >= 0; i-- {
 		if len(chatManage.History[i].KnowledgeReferences) > 0 {
-			// Mark all references as history matches
-			for _, reference := range chatManage.History[i].KnowledgeReferences {
-				reference.MatchType = types.MatchTypeHistory
-			}
 			return chatManage.History[i].KnowledgeReferences
 		}
 	}

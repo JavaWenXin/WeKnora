@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/searchutil"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 )
@@ -202,6 +203,7 @@ func (t *ListDocumentsTool) listScoped(
 	}
 	listPage := func(filter types.KnowledgeListFilter, p, size int) ([]*types.Knowledge, int64, error) {
 		filter.Keyword = keyword
+		filter.ExcludeDisabledGit = true
 		result, err := t.knowledgeService.ListPagedKnowledgeByKnowledgeBaseID(
 			listCtx, kbID, &types.Pagination{Page: p, PageSize: size}, filter,
 		)
@@ -242,7 +244,7 @@ func (t *ListDocumentsTool) listScoped(
 		return nil, 0, err
 	}
 	for _, k := range explicit {
-		if k != nil && k.KnowledgeBaseID == kbID && knowledgeMatchesKeyword(k, keyword) {
+		if k != nil && k.KnowledgeBaseID == kbID && !searchutil.IsDisabledGitKnowledge(k) && knowledgeMatchesKeyword(k, keyword) {
 			union[k.ID] = k
 		}
 	}

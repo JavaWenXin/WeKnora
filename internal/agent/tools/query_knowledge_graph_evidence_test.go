@@ -152,7 +152,7 @@ func executeGraphEvidenceTool(t *testing.T, tool *QueryKnowledgeGraphTool) *type
 func TestQueryKnowledgeGraph_RejectsInvalidEndpointEvidenceInEveryScope(t *testing.T) {
 	for _, scope := range graphEvidenceScopes() {
 		for _, invalid := range []string{
-			"disabled chunk", "deleted chunk", "foreign KB", "deleted document",
+			"disabled chunk", "deleted chunk", "foreign KB", "deleted document", "disabled git document",
 			"missing target evidence", "no chunk references",
 		} {
 			t.Run(scope.name+"/"+invalid, func(t *testing.T) {
@@ -167,6 +167,9 @@ func TestQueryKnowledgeGraph_RejectsInvalidEndpointEvidenceInEveryScope(t *testi
 					delete(chunks.chunks, "c1")
 				case "foreign KB":
 					chunk.KnowledgeBaseID = "kb-other"
+				case "disabled git document":
+					documents.documents["doc"].Channel = types.ConnectorTypeGitRepo
+					documents.documents["doc"].EnableStatus = "disabled"
 				case "deleted document":
 					delete(documents.documents, "doc")
 				case "missing target evidence":

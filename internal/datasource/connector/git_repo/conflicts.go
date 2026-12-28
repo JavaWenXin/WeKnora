@@ -65,6 +65,12 @@ func Conflict(docs types.GitDocuments, source, external string, b types.GitBindi
 		if b.BlobID == c.BlobID && b.FileHash != c.FileHash {
 			return "target_unverified"
 		}
+		if b.DisabledTaskID != "" || c.RestoreTaskID != "" {
+			if b.DisabledTaskID == "" || b.DisabledTaskID != c.RestoreTaskID || !doc.Disabled || !doc.IndexReady && !(c.Kind == types.GitUpdated && doc.Rebuildable) {
+				return "restore_conflict"
+			}
+			return ""
+		}
 		if !doc.Healthy {
 			return "target_unhealthy"
 		}

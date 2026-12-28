@@ -60,6 +60,13 @@ func lockGitPreviewMember(ctx context.Context, tx *gorm.DB, p *types.GitPreview)
 }
 
 func (r *DataSourceRepository) SaveGitPreview(ctx context.Context, p *types.GitPreview) error {
+	if p.CanDisable() {
+		count, err := gitPublicationCount(r.db.WithContext(ctx), p)
+		if err != nil {
+			return err
+		}
+		p.PublicationCount = count
+	}
 	payload, err := json.Marshal(p)
 	if err != nil {
 		return err
@@ -264,6 +271,7 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 		if b.DataSourceID != pub.DataSourceID || b.KnowledgeID != pub.KnowledgeID || b.Path != pub.Path {
 			return nil, types.ErrGitPreviewInvalid
 		}
+		b.DisabledTaskID = pub.DisabledTaskID
 		b.SourceURL = pub.SourceURL
 		b.TargetVersion = pub.TargetVersion
 		b.IntentID, b.FileHash, b.PublishedSHA = pub.IntentID, pub.FileHash, pub.PublishedSHA
@@ -306,6 +314,9 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			return err
 		}
 		if existing != nil {
+			if existing.PublicationVersion == types.GitDisableTaskVersion {
+				return types.ErrGitPreviewInvalid
+			}
 			task = existing
 			return nil
 		}
@@ -364,10 +375,16 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 				previous[b.Path] = b
 			}
 		}
+		if err := restoreGitSelection(ctx, tx, &ds, p, task, previous); err != nil {
+			return err
+		}
 		results := make([]gitResultRow, len(p.Changes))
 		for i, c := range p.Changes {
 			repair := c.Kind == types.GitConflict && c.BlobID != "" && (c.Reason == "target_missing" || c.Reason == "target_unhealthy")
 			status := "skipped"
+			if c.Kind == types.GitRestore && c.RestoreTaskID != "" {
+				status = "completed"
+			}
 			if repair {
 				status = "failed"
 			}
@@ -398,7 +415,7 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			if c.Kind == types.GitUpdated {
 				results[i].PublishedSHA = previous[c.Path].PublishedSHA
 			}
-			if c.Kind == types.GitUnchanged || repair {
+			if c.Kind == types.GitUnchanged || c.Kind == types.GitRestore || repair {
 				b := previous[c.Path]
 				results[i].KnowledgeID = b.KnowledgeID
 				results[i].PublishedSHA = b.PublishedSHA
@@ -466,6 +483,10 @@ func (r *DataSourceRepository) LoadGitTask(ctx context.Context, scope *types.Git
 	}
 	db := r.db.WithContext(ctx)
 	_, task, err := gitTaskHeader(db.Where("p.id=? AND p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND p.user_id=?", scope.ID, scope.TenantID, scope.KnowledgeBaseID, scope.DataSourceID, scope.UserID))
+	if errors.Is(err, types.ErrGitPreviewInvalid) {
+		disabled, _, e := loadDisableTask(db, scope)
+		return disabled, e
+	}
 	if err != nil {
 		return nil, err
 	}

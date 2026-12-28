@@ -160,7 +160,7 @@ func (p *PluginSearchEntity) OnEvent(ctx context.Context,
 		// A chunk can outlive its soft-deleted document, and a disabled
 		// chunk must not come back through the graph either.
 		knowledge := knowledgeMap[chunk.KnowledgeID]
-		if knowledge == nil || !chunk.IsEnabled {
+		if knowledge == nil || searchutil.IsDisabledGitKnowledge(knowledge) || !chunk.IsEnabled {
 			continue
 		}
 		entityResults = append(entityResults, chunk2SearchResult(chunk, knowledge))

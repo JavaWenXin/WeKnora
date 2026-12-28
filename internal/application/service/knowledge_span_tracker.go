@@ -228,6 +228,8 @@ func (t *spanTracker) touchKnowledgeHeartbeat(ctx context.Context, knowledgeID, 
 	}
 	if err := t.db.WithContext(ctx).Model(&types.Knowledge{}).
 		Where("id = ?", knowledgeID).
+		// Git uses the terminal timestamp to detect edits before retry or restore.
+		Where("COALESCE(channel, '') <> ? OR COALESCE(parse_status, '') NOT IN ?", types.ConnectorTypeGitRepo, []string{types.ParseStatusFailed, types.ParseStatusCancelled, types.ParseStatusCompleted}).
 		Update("updated_at", time.Now().UTC()).Error; err != nil {
 		// Don't log every failure — heartbeat is best-effort and
 		// noisy logs would drown out real errors. Single line at

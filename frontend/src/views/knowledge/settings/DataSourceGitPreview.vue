@@ -3,13 +3,13 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useGitSession } from './useGitSession'
 import {
-  confirmGit, getGitPreview, getGitTask, getLatestGitTask, previewGit, retryGitTask,
-  type GitPreview, type GitPreviewTask, type GitTaskResult, type GitTaskView,
+  confirmGit, disableGit, getGitPreview, getGitTask, getLatestGitTask, previewGit, retryGitTask,
+  type GitChange, type GitPreview, type GitPreviewTask, type GitTaskResult, type GitTaskView,
 } from '@/api/datasource'
 
 const props = defineProps<{ sourceId: string }>()
 const { t } = useI18n()
-const { available, checkSession, sessionGuard } = useGitSession()
+const { available, identity, checkSession, sessionGuard } = useGitSession()
 const include = ref('')
 const exclude = ref('')
 const preview = ref<GitPreview>()
@@ -25,21 +25,36 @@ const verifyingPage = ref<number>()
 const retryOrdinal = ref<number>()
 const retryPage = ref<number>()
 let poll: ReturnType<typeof setTimeout> | undefined
+const selected = ref(new Set<string>())
+const reviewing = ref(false)
+const disableMode = computed(() => preview.value?.can_disable === true)
 const removal = ref(false)
 const separate = ref<string[]>([])
-const pendingConfirmation = ref<{ sourceId: string; previewId: string; removal: boolean }>()
+const pendingConfirmation = ref<string>()
 const busy = ref<'preview' | 'page' | 'confirm'>()
 const error = ref('')
 const taskError = ref('')
 const expired = ref(false)
 const blocked = computed(() => {
-  if (pendingConfirmation.value) return ''
   if (expired.value) return 'expired'
   if (preview.value?.zero_matches) return 'zeroMatches'
   return preview.value?.confirmable ? '' : 'invalidPreview'
 })
-const canConfirm = computed(() => !blocked.value && verifyingPage.value === undefined && retryOrdinal.value === undefined && !busy.value && !!preview.value &&
-  (!preview.value.counts.pending_disable || removal.value))
+const encoder = new TextEncoder()
+function exceedsRequestLimit(body: object) {
+  return encoder.encode(JSON.stringify(body)).byteLength > 128 * 1024
+}
+
+const rules = computed(() => ({
+  include: include.value.split(/\r?\n/),
+  exclude: exclude.value === '' ? [] : exclude.value.split(/\r?\n/),
+}))
+const previewTooLarge = computed(() => exceedsRequestLimit(rules.value))
+const disableTooLarge = computed(() => exceedsRequestLimit({ paths: [...selected.value] }))
+const canSubmit = computed(() => verifyingPage.value === undefined && retryOrdinal.value === undefined && !busy.value && !!preview.value)
+const canDisable = computed(() => canSubmit.value && disableMode.value && !expired.value && selected.value.size > 0 && !disableTooLarge.value)
+const canConfirm = computed(() => canSubmit.value && !disableMode.value && !blocked.value &&
+  (!preview.value?.counts.pending_disable || removal.value))
 let generation = 0
 let taskGeneration = 0
 
@@ -72,12 +87,14 @@ function resetPreview() {
   error.value = ''
   preview.value = undefined
   pendingConfirmation.value = undefined
+  selected.value.clear()
+  reviewing.value = false
   removal.value = false
   separate.value = []
   busy.value = undefined
 }
 
-const confirming = computed(() => busy.value === 'confirm')
+const confirming = computed(() => busy.value === 'confirm' || !!pendingConfirmation.value)
 
 function editRule(rule: 'include' | 'exclude', value: string) {
   const target = rule === 'include' ? include : exclude
@@ -92,10 +109,9 @@ function clearSource() {
   resetPreview()
   resetTask()
 }
-watch(available, allowed => { if (!allowed) clearSource() }, { flush: 'sync' })
-watch(() => props.sourceId, id => {
+watch([() => props.sourceId, identity, available], ([id, , allowed]) => {
   clearSource()
-  if (id) loadTask(1)
+  if (id && allowed) loadTask(1)
 }, { flush: 'sync', immediate: true })
 onBeforeUnmount(clearSource)
 
@@ -103,7 +119,7 @@ function accessLost(status?: number, code?: string) {
   return status === 401 || status === 403 || status === 404 || code === 'git_preview_not_found'
 }
 
-const navigationDisabled = computed(() => loadingTask.value || confirming.value || !!pendingConfirmation.value ||
+const navigationDisabled = computed(() => loadingTask.value || confirming.value ||
   retryOrdinal.value !== undefined || verifyingPage.value !== undefined)
 
 function switchTask(previewId?: string) {
@@ -118,13 +134,15 @@ async function loadTask(page: number) {
   if (loadingTask.value || retryOrdinal.value !== undefined || !checkSession()) return
   clearTimeout(poll)
   const current = taskGeneration
-  const previewId = task.value?.preview_id ?? historyPreviewId.value
+  const previewId = pendingConfirmation.value ?? task.value?.preview_id ?? historyPreviewId.value
   loadingTask.value = true
   retryPage.value = undefined
   taskError.value = ''
   try {
     const view = previewId ? await getGitTask(props.sourceId, previewId, page) : await getLatestGitTask(props.sourceId, page)
     if (current !== taskGeneration || !checkSession()) return
+    if (previewId && view.preview_id !== previewId) throw new Error('Unexpected Git task')
+    pendingConfirmation.value = undefined
     verifyingPage.value = undefined
     task.value = view
     details.value = view
@@ -140,8 +158,13 @@ async function loadTask(page: number) {
       taskError.value = 'unavailable'
       return
     }
+    if (pendingConfirmation.value && $httpStatus === 409) {
+      clearSource()
+      taskError.value = 'invalidPreview'
+      return
+    }
     retryPage.value = page
-    taskError.value = 'failed'
+    taskError.value = pendingConfirmation.value ? 'confirmationUnknown' : 'failed'
   } finally {
     if (current === taskGeneration) loadingTask.value = false
   }
@@ -166,7 +189,7 @@ async function retryFile(row: GitTaskResult) {
   try {
     const result = await retryGitTask(props.sourceId, view.preview_id, row.ordinal, view.generation, currentRequest)
     if (!currentRequest()) return
-    task.value = result
+    if (result?.preview_id === view.preview_id && result.id === view.id) task.value = result
     details.value = undefined
     retryOrdinal.value = undefined
     await loadTask(view.page)
@@ -185,14 +208,20 @@ async function retryFile(row: GitTaskResult) {
   }
 }
 
+function changeReason(change: GitChange) {
+  if (change.reason !== 'restore') return change.reason
+  return change.kind === 'updated' ? 'restoreUpdated' : undefined
+}
+
 function resultStatus(row: GitTaskResult) {
+  if (row.status === 'completed' && (row.kind === 'restore' || row.reason === 'restore')) return 'restored'
   if (row.status === 'skipped' && ['conflict', 'added', 'updated'].includes(row.kind)) return 'conflict'
   if (row.status === 'failed') return 'taskFailed'
   return row.status
 }
 
 const pageCounts = computed(() => {
-  const counts = { queued: 0, processing: 0, completed: 0, conflict: 0, skipped: 0, taskFailed: 0 }
+  const counts = { queued: 0, processing: 0, completed: 0, disabled: 0, restored: 0, conflict: 0, skipped: 0, taskFailed: 0 }
   for (const row of details.value?.results ?? []) {
     const status = resultStatus(row)
     const key = status === 'uncertain' ? 'taskFailed' : status === 'submitted' ? 'processing' : status
@@ -214,55 +243,75 @@ function sourceLink(value?: string) {
 const rows = computed(() => details.value?.results.map(row => ({ ...row, link: sourceLink(row.source_url) })))
 
 function createPreview(paths: string[]) {
-  if (busy.value || pendingConfirmation.value) return
+  if (busy.value || pendingConfirmation.value || previewTooLarge.value) return
+  if (paths.length && exceedsRequestLimit({ ...rules.value, create_separate: paths })) {
+    error.value = 'previewTooLarge'
+    return
+  }
   resetPreview()
-  const included = include.value.split(/\r?\n/)
-  const excluded = exclude.value === '' ? [] : exclude.value.split(/\r?\n/)
+  const { include: included, exclude: excluded } = rules.value
   if ([...included, ...excluded].some(line => !line.trim())) {
     error.value = 'emptyRule'
     return
   }
-  return run('preview', () => previewGit(props.sourceId, included, excluded, paths.length ? paths : undefined), result => {
+  return run('preview', current => previewGit(props.sourceId, included, excluded, paths.length ? paths : undefined, current), result => {
     separate.value = paths
     showPreview(result)
   })
 }
 
+function selectPath(path: string, checked: boolean) {
+  if (!disableMode.value || expired.value || busy.value || reviewing.value || !checkSession()) return
+  if (checked) selected.value.add(path)
+  else selected.value.delete(path)
+}
+
 function changePage(page: number) {
   const snapshot = preview.value
-  if (!snapshot || busy.value) return
+  if (!snapshot || busy.value || reviewing.value) return
   return run('page', () => getGitPreview(props.sourceId, snapshot.id, page), showPreview)
+}
+
+function reviewDisable() {
+  if (canDisable.value && checkSession()) reviewing.value = true
 }
 
 function confirm() {
   const snapshot = preview.value
-  if (!snapshot || !canConfirm.value) return
-  if (!pendingConfirmation.value && isExpired(snapshot)) {
+  if (!snapshot || !(reviewing.value ? canDisable.value : canConfirm.value)) return
+  if (isExpired(snapshot)) {
     expired.value = true
     return
   }
-  pendingConfirmation.value ??= { sourceId: props.sourceId, previewId: snapshot.id, removal: removal.value }
-  const attempt = pendingConfirmation.value
-  return run('confirm', () => confirmGit(attempt.sourceId, attempt.previewId, attempt.removal, true), result => {
-    pendingConfirmation.value = undefined
+  const paths = reviewing.value ? [...selected.value] : undefined
+  return run('confirm', current => paths
+    ? disableGit(props.sourceId, snapshot.id, paths, current)
+    : confirmGit(props.sourceId, snapshot.id, removal.value, true, current), result => {
+    if (result?.preview_id !== snapshot.id || !result.id) throw new Error('Unexpected Git confirmation')
+    resetPreview()
     resetTask()
     task.value = result
-    preview.value = undefined
     if (result.status !== 'pending') loadTask(1)
   })
 }
 
 function showPreview(result: GitPreview) {
+  if (preview.value && (preview.value.id !== result.id || preview.value.can_disable !== result.can_disable)) {
+    selected.value.clear()
+    reviewing.value = false
+    removal.value = false
+  }
   preview.value = result
 }
 
-async function run<T>(operation: NonNullable<typeof busy.value>, request: () => Promise<T>, accept: (result: T) => void) {
+async function run<T>(operation: NonNullable<typeof busy.value>, request: (current: () => boolean) => Promise<T>, accept: (result: T) => void) {
   if (!checkSession()) return
   const current = generation
   busy.value = operation
   error.value = ''
   try {
-    const result = await request()
+    const sameSession = sessionGuard()
+    const result = await request(() => current === generation && sameSession())
     if (current === generation && checkSession()) accept(result)
   } catch (cause) {
     if (current !== generation || !checkSession()) return
@@ -274,9 +323,15 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: () => 
       resetPreview()
       error.value = 'invalidPreview'
     } else if ($httpStatus === 400) {
-      if (operation === 'confirm') pendingConfirmation.value = undefined
       error.value = 'invalidRules'
-    } else if (operation !== 'confirm') {
+    } else if (operation === 'confirm' && preview.value) {
+      const id = preview.value.id
+      resetPreview()
+      resetTask()
+      pendingConfirmation.value = id
+      verifyingPage.value = 1
+      await loadTask(1)
+    } else {
       error.value = 'failed'
     }
   } finally {
@@ -300,10 +355,11 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: () => 
           placeholder="docs/tmp/**" :autosize="{ minRows: 2, maxRows: 5 }" />
       </label>
     </div>
-    <t-button variant="outline" :disabled="!!busy || !!pendingConfirmation" :loading="busy === 'preview'" @click="createPreview([])">
+    <t-button variant="outline" :disabled="!!busy || !!pendingConfirmation || previewTooLarge" :loading="busy === 'preview'" @click="createPreview([])">
       {{ t('datasource.gitRepo.generate') }}
     </t-button>
-    <div v-if="error" role="alert">{{ t(`datasource.gitRepo.${error}`) }}</div>
+    <div v-if="previewTooLarge" role="alert">{{ t('datasource.gitRepo.previewTooLarge') }}</div>
+    <div v-else-if="error" role="alert">{{ t(`datasource.gitRepo.${error}`) }}</div>
     <template v-if="preview">
       <div>
         <code>SHA {{ preview.sha }}</code>
@@ -318,12 +374,17 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: () => 
       <div v-if="preview.unmatched_exclude?.length">{{ t('datasource.gitRepo.unmatchedExclude') }} {{ preview.unmatched_exclude.join(', ') }}</div>
       <div :key="preview.page" class="changes">
         <div v-for="change in preview.changes" :key="change.path" class="change">
-          <code dir="auto">{{ change.path }}</code>
+          <t-checkbox v-if="disableMode && change.kind === 'pending_disable' && change.reason === 'outside_selection'"
+            :modelValue="selected.has(change.path)" :disabled="!!busy || expired || reviewing"
+            @update:modelValue="selectPath(change.path, $event === true)">
+            <code dir="auto">{{ change.path }}</code>
+          </t-checkbox>
+          <code v-else dir="auto">{{ change.path }}</code>
           <span>{{ t(`datasource.gitRepo.${change.kind}`) }}</span>
           <span>
-            <template v-if="change.reason">{{ t(`datasource.gitRepo.${change.reason}`) }}</template>
+            <template v-if="changeReason(change)">{{ t(`datasource.gitRepo.${changeReason(change)}`) }}</template>
             <template v-if="change.create_separate">{{ t('datasource.gitRepo.separateSelected') }}</template>
-            <t-button v-if="change.kind === 'conflict' && change.reason === 'manual_name' && !pendingConfirmation"
+            <t-button v-if="change.kind === 'conflict' && change.reason === 'manual_name'"
               class="separate" variant="text" theme="primary" size="small" :disabled="!!busy" @click="createPreview([...separate, change.path])">
               {{ t('datasource.gitRepo.createSeparate') }}
             </t-button>
@@ -331,22 +392,40 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: () => 
         </div>
       </div>
       <t-pagination v-if="preview.total > preview.page_size" :current="preview.page" :page-size="preview.page_size"
-        :total="preview.total" :show-page-size="false" :disabled="!!busy" theme="simple" @current-change="changePage" />
+        :total="preview.total" :show-page-size="false" :disabled="!!busy || reviewing" theme="simple" @current-change="changePage" />
 
-      <div v-if="pendingConfirmation && !confirming" role="status">
-        {{ t('datasource.gitRepo.confirmationUnknown') }}
-      </div>
-      <div v-else-if="blocked" role="alert">{{ t(`datasource.gitRepo.${blocked}`) }}</div>
-      <t-checkbox v-else-if="!pendingConfirmation && preview.counts.pending_disable" v-model="removal" :disabled="!!busy">
-        {{ t('datasource.gitRepo.confirmRemoval', { count: preview.counts.pending_disable }) }}
-      </t-checkbox>
-      <div v-if="!pendingConfirmation" class="hint">
-        {{ t('datasource.gitRepo.preview') }}
-        <div v-if="separate.length">{{ t('datasource.gitRepo.separateSelected') }} · {{ separate.join(', ') }}</div>
-      </div>
-      <t-button theme="primary" :loading="confirming" :disabled="!canConfirm" @click="confirm">
-        {{ t(pendingConfirmation && !confirming ? 'datasource.gitRepo.retryConfirmation' : 'datasource.gitRepo.confirm') }}
-      </t-button>
+      <template v-if="disableMode">
+        <div v-if="expired" role="alert">{{ t('datasource.gitRepo.expired') }}</div>
+        <div v-if="disableTooLarge" role="alert">{{ t('datasource.gitRepo.disableTooLarge') }}</div>
+        <div class="hint">{{ t('datasource.gitRepo.disableSelection', { count: selected.size }) }}</div>
+        <t-button v-if="!reviewing" theme="danger" variant="outline" :disabled="!canDisable" @click="reviewDisable">
+          {{ t('datasource.gitRepo.reviewDisable') }}
+        </t-button>
+        <div v-else role="status">
+          {{ t('datasource.gitRepo.disableWarning', { count: selected.size }) }}
+          <ul class="changes">
+            <li v-for="path in selected" :key="path"><code dir="auto">{{ path }}</code></li>
+          </ul>
+          <div class="counts">
+            <t-button variant="outline" @click="reviewing = false">{{ t('datasource.gitRepo.backToSelection') }}</t-button>
+            <t-button theme="danger" :disabled="!canDisable" @click="confirm">{{ t('datasource.gitRepo.confirmDisable') }}</t-button>
+          </div>
+        </div>
+      </template>
+      <template v-else>
+        <div v-if="preview.counts.pending_disable" class="hint">{{ t('datasource.gitRepo.disableBlocked') }}</div>
+        <div v-if="blocked" role="alert">{{ t(`datasource.gitRepo.${blocked}`) }}</div>
+        <t-checkbox v-else-if="preview.counts.pending_disable" v-model="removal" :disabled="!!busy">
+          {{ t('datasource.gitRepo.confirmRemoval', { count: preview.counts.pending_disable }) }}
+        </t-checkbox>
+        <div class="hint">
+          {{ t('datasource.gitRepo.preview') }}
+          <div v-if="separate.length">{{ t('datasource.gitRepo.separateSelected') }} · {{ separate.join(', ') }}</div>
+        </div>
+        <t-button theme="primary" :loading="confirming" :disabled="!canConfirm" @click="confirm">
+          {{ t('datasource.gitRepo.confirm') }}
+        </t-button>
+      </template>
     </template>
     <template v-if="task">
       <div role="status">
@@ -366,7 +445,10 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: () => 
           <div v-for="row in rows" :key="row.path" class="change">
             <code dir="auto">{{ row.path }}</code>
             <span>{{ t(`datasource.gitRepo.${row.kind}`) }} · {{ t(`datasource.gitRepo.${resultStatus(row)}`) }}</span>
-            <span v-if="row.reason">{{ t(`datasource.gitRepo.${row.reason}`) }}</span>
+            <span v-if="changeReason(row)">{{ t(`datasource.gitRepo.${changeReason(row)}`) }}</span>
+            <div v-if="row.kind === 'pending_disable' && row.status === 'failed' && !row.retryable" class="recovery">
+              {{ t('datasource.gitRepo.disableReselect') }}
+            </div>
             <div v-if="row.knowledge_id || row.published_sha || row.link" class="source">
               <code v-if="row.knowledge_id">{{ t('datasource.gitRepo.documentId') }} {{ row.knowledge_id }}</code>
               <code v-if="row.published_sha">{{ t('datasource.gitRepo.lastSuccess') }} SHA {{ row.published_sha }}</code>

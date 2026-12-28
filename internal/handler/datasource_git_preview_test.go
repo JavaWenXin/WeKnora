@@ -13,12 +13,40 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/service"
 	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
 type httpGitCache struct{ service.GitSnapshotCache }
+
+type disableHTTPService struct {
+	*service.DataSourceService
+	t *testing.T
+}
+
+func (s disableHTTPService) DisableGit(_ context.Context, source, preview string, paths []string) (*types.GitPreviewTask, error) {
+	require.Equal(s.t, "src", source)
+	require.Equal(s.t, "preview", preview)
+	require.Equal(s.t, []string{"旧目录/a.md"}, paths)
+	return &types.GitPreviewTask{ID: "task", PreviewID: preview, Status: "queued", APIKeyID: 42}, nil
+}
+
+func TestGitDisableHTTPAccepted(t *testing.T) {
+	h := DataSourceHandler{service: disableHTTPService{t: t}}
+	r := gin.New()
+	r.POST("/:id/git/previews/:previewID/disable", h.DisableGit)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest("POST", "/src/git/previews/preview/disable", strings.NewReader(`{"paths":["旧目录/a.md"]}`)))
+	require.Equal(t, 202, w.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	require.Equal(t, "task", body["id"])
+	require.Equal(t, "preview", body["preview_id"])
+	require.Equal(t, "queued", body["status"])
+	require.NotContains(t, body, "api_key_id")
+}
 
 func (httpGitCache) ReadManifest(ctx context.Context, _ uint64, _ string, load func(context.Context) (*types.DataSourceConfig, error), _ *gitrepo.Rules, _ int64) (gitrepo.ManifestResult, error) {
 	_, err := load(ctx)
@@ -70,6 +98,7 @@ func TestGitPreviewHTTP(t *testing.T) {
 	r.POST(base, h.PreviewGit)
 	r.GET(base+"/:previewID", h.GetGitPreview)
 	r.POST(base+"/:previewID/confirm", h.ConfirmGit)
+	r.POST(base+"/:previewID/disable", h.DisableGit)
 	r.GET(base+"/:previewID/task", h.GetGitTask)
 	r.POST(base+"/:previewID/task/retry", h.RetryGit)
 	r.GET("/datasource/:id/git/tasks/latest", h.GetGitTask)
@@ -100,6 +129,10 @@ func TestGitPreviewHTTP(t *testing.T) {
 	path := "/git/previews/" + p.ID
 	require.Contains(t, call("GET", path+"?page=2&page_size=1", "", 200), "b.md")
 	require.Contains(t, call("GET", path, "", 200), `"page_size":50`)
+	for _, body := range []string{`{}`, `{"confirm_removal":true}`, `{"paths":null}`, `{"paths":[]}`, `{"paths":["../a.md"]}`, `{"paths":["a.md","a.md"]}`, `{"paths":["a.md"],"paths":["b.md"]}`, `{"paths":["a.md"],"user_id":"u"}`} {
+		call("POST", path+"/disable", body, 400)
+	}
+	call("POST", path+"/disable", `{"paths":["a.md"]}`, 409)
 	call("POST", path+"/confirm", `{"include":["b.md"]}`, 400)
 	responses := make(chan *httptest.ResponseRecorder, 2)
 	start := make(chan struct{})
@@ -182,4 +215,31 @@ func TestGitPreviewHTTP(t *testing.T) {
 	caller.UserID = "u"
 	caller.Role = types.TenantRoleViewer
 	call("POST", path+"/confirm", `{}`, 404)
+}
+
+func TestGitDisablePagination(t *testing.T) {
+	var p types.GitPreview
+	require.NoError(t, json.Unmarshal([]byte(`{"publication_version":1,"disable_version":1,"counts":{"pending_disable":2},"changes":[{"path":"a.md","kind":"pending_disable","reason":"outside_selection","binding_version":1},{"path":"b.md","kind":"pending_disable","reason":"outside_selection","binding_version":2}],"zero_matches":true}`), &p))
+	check := func(want bool) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		writeGitPreview(c, &p, nil, 1, 1)
+		var response struct {
+			CanDisable *bool             `json:"can_disable"`
+			Changes    []types.GitChange `json:"changes"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+		require.NotNil(t, response.CanDisable)
+		require.Equal(t, want, *response.CanDisable)
+		require.Len(t, response.Changes, 1)
+		require.Len(t, p.Changes, 2)
+	}
+	check(true)
+	p.ZeroMatches = false
+	p.Confirmable = true
+	p.Counts[types.GitPendingDisable] = 1
+	p.Counts[types.GitAdded] = 1
+	p.Changes[1] = types.GitChange{Path: "new.md", Kind: types.GitAdded}
+	check(false)
 }
