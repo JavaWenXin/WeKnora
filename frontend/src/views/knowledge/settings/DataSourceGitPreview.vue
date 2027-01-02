@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { gitSyncNotice } from './gitSyncResult'
+import { MessagePlugin } from 'tdesign-vue-next'
 import { useGitSession } from './useGitSession'
 import {
   getGitHistory, type GitHistory, confirmGit, reconcileGit, disableGit, getGitPreview, getGitTask, getLatestGitTask, previewGit, retryGitTask,
@@ -310,6 +312,11 @@ function reconcile() {
   return run('preview', current => reconcileGit(props.sourceId, current), result => {
     if ('preview_id' in result) {
       resetTask()
+      const notice = gitSyncNotice(result)
+      if (notice) {
+        MessagePlugin.info(t(notice))
+        return
+      }
       task.value = result
       loadTask(1)
       return

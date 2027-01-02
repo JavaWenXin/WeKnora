@@ -43,6 +43,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
   const errors: string[] = []
   const dependencies: Record<string, unknown> = {
     vue: createRequire(import.meta.url)('vue'),
+    './gitSyncResult': createRequire(import.meta.url)('./gitSyncResult'),
     'vue-i18n': { useI18n: () => ({ t: (key: string) => key }) },
     '@/api/datasource': { getLatestGitTask: async () => { throw { $httpStatus: 404 } }, ...api },
     '@/stores/auth': { useAuthStore: () => ({
@@ -1270,4 +1271,14 @@ test('a late history page cannot expose results after sign-out', async t => {
   pending.resolve({ tasks: [{ ...taskPage('completed'), authorized_by: 'private-user' }], total: 1 })
   await flush()
   assert.doesNotMatch(ui.text(), /private-user|current-sha/)
+})
+
+test('empty reconciliation does not load a previous task', async t => {
+  const latest = t.mock.fn(async () => { throw { $httpStatus: 404 } })
+  const ui = mount(t, { getLatestGitTask: latest, reconcileGit: async () => ({ status: 'unchanged', preview_id: '' }) })
+  await flush()
+  const before = latest.mock.callCount()
+  await ui.button('reconcile').onClick()
+  await flush()
+  assert.equal(latest.mock.callCount(), before)
 })

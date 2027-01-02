@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { gitSyncNotice } from './gitSyncResult'
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { useI18n } from 'vue-i18n'
@@ -51,8 +52,8 @@ async function runGit(ds: DataSource) {
   try {
     const result = await syncGitNow(ds.id, current)
     if (!current()) return
-    if (result.status === 'unchanged') MessagePlugin.info(t('datasource.gitRepo.noChanges'))
-    else if (result.status === 'queued' && !result.id) MessagePlugin.info(t('datasource.gitRepo.queued'))
+    const notice = gitSyncNotice(result)
+    if (notice) MessagePlugin.info(t(notice))
     else openGitPreview(ds.id, result.status === 'preview' ? result.preview_id : '')
     await loadList(true)
   } catch (cause) {
