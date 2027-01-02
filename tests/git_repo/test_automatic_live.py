@@ -1,6 +1,8 @@
 import http.client
+import http.server
 import json
 import os
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -96,3 +98,55 @@ class AutomaticSync(unittest.TestCase):
         self.assertFalse(poll['id'])
         self.assertEqual(self.request(self.path + '/git/tasks'), history)
         self.assertEqual(self.inventory(), before)
+
+
+@unittest.skipUnless(os.getenv('G14_RSS_KB'), 'requires a dedicated empty RSS knowledge base')
+class RSSDefaults(unittest.TestCase):
+    def test_rss_defaults(self):
+        kb = str(UUID(os.environ['G14_RSS_KB']))
+        headers = {'Authorization': 'Bearer ' + os.environ['G14_ADMIN_TOKEN'], 'Content-Type': 'application/json'}
+
+        def request(path, body=None):
+            conn = http.client.HTTPConnection('127.0.0.1', 18770, timeout=30)
+            try:
+                conn.request('POST' if body else 'GET', '/api/v1/' + path,
+                             json.dumps(body) if body else None, headers)
+                response = conn.getresponse()
+                self.assertIn(response.status, (200, 201))
+                return json.load(response)
+            finally:
+                conn.close()
+
+        self.assertEqual(request('knowledge-bases/' + kb)['data']['name'], 'G14 rss')
+        fetched = threading.Event()
+
+        class Feed(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/rss+xml')
+                self.end_headers()
+                self.wfile.write(b'<rss version="2.0"><channel><title>Fixture</title><description>Test</description>'
+                                 b'<link>https://example.invalid/</link></channel></rss>')
+                fetched.set()
+
+        with http.server.HTTPServer(('127.0.0.1', 0), Feed) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                config = dict(type='rss', settings=dict(feed_urls=f'http://127.0.0.1:{server.server_port}/feed'))
+                created = request('datasource', dict(type='rss', name='G14 RSS', knowledge_base_id=kb, config=config))
+                self.assertTrue(fetched.is_set())
+                saved = request('datasource/' + str(UUID(created['id'])))
+            finally:
+                server.shutdown()
+                thread.join()
+        for source in (created, saved):
+            self.assertEqual(source['knowledge_base_id'], kb)
+            self.assertEqual(source['type'], 'rss')
+            self.assertNotIn('git_sync', source['config'])
+            self.assertEqual(source['sync_mode'], 'incremental')
+            self.assertEqual(source['status'], 'active')
+            self.assertEqual(source['conflict_strategy'], 'overwrite')
+            self.assertEqual(source['sync_log_retention_days'], 30)
+            self.assertIs(source['sync_deletions'], False)
+            self.assertEqual(source['sync_schedule'], '')

@@ -94,6 +94,31 @@ func TestGitScheduledCheck(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestGitMissedPeriodsCoalesceAfterRestart(t *testing.T) {
+	s, f, ctx, cache, queue := scheduleFixture(t)
+	first := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
+	require.NoError(t, s.CheckGitSchedules(t.Context(), first))
+	require.Len(t, queue, 1)
+	var job gitJob
+	require.NoError(t, json.Unmarshal((<-queue).Payload(), &job))
+	require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, job.ID, "queued", "completed", "", job.Generation))
+
+	restarted := *s
+	resumed := first.Add(105 * time.Minute)
+	for _, tick := range []time.Time{resumed, resumed.Add(time.Minute), resumed.Add(14 * time.Minute)} {
+		require.NoError(t, restarted.CheckGitSchedules(t.Context(), tick))
+	}
+	require.EqualValues(t, 2, cache.heads.Load())
+	require.Empty(t, queue)
+	history, err := restarted.GitHistory(ctx, f.ds.ID, 1, 10)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, history.Total)
+
+	require.NoError(t, restarted.CheckGitSchedules(t.Context(), first.Add(2*time.Hour)))
+	require.EqualValues(t, 3, cache.heads.Load())
+	require.Empty(t, queue)
+}
+
 func TestGitSchedulePauseResume(t *testing.T) {
 	s, f, ctx, c, q := scheduleFixture(t)
 	require.NoError(t, s.PauseDataSource(ctx, f.ds.ID))
