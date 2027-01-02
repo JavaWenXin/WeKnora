@@ -182,11 +182,22 @@ func (r *DataSourceRepository) FinishGitTask(ctx context.Context, id, from, stat
 		if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status=? AND generation=?", id, from, generation).Update("status", status)); err != nil {
 			return err
 		}
+		if from == "running" && reason == "" && (status == "partial" || status == "failed" || status == "completed") {
+			if err := finishGitRetry(tx, id, generation, status); err != nil {
+				return err
+			}
+		}
 		if status == "completed" {
 			return recordGitSyncSuccess(tx, id)
 		}
 		if reason == "" {
 			return nil
+		}
+		if reason == GitAuthorizationFailed {
+			if err := pauseGitTask(tx, id); err != nil {
+				return err
+			}
+			reason = "task_invalid"
 		}
 		if reason == "task_invalid" {
 			if err := tx.Model(&types.GitPublishResult{}).Where("task_id=? AND status IN ('submitted','processing')", id).Update("reason", reason).Error; err != nil {

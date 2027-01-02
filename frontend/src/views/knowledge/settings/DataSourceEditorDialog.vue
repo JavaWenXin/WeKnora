@@ -1075,6 +1075,7 @@ watch(visible, (v) => {
       conflict_strategy: props.dataSource.conflict_strategy,
       sync_deletions: props.dataSource.sync_deletions,
     }
+    if (isGitRepo.value && gitReauthorization.value) form.value.config.settings.snapshot_authorized = false
     selectedResourceIds.value = form.value.config?.resource_ids || []
     if (form.value.type === 'wecom_drive') {
       form.value.sync_deletions = false
@@ -1208,6 +1209,7 @@ const gitSchedule = ref('0 */30 * * * *')
 const gitDeletions = ref(true)
 const gitInclude = ref('**')
 const gitExclude = ref('')
+const gitReauthorization = computed(() => props.dataSource?.error_message === 'git_authorization_failed')
 const gitRunNow = ref(true)
 function resetGitPolicy(policy?: GitSyncPolicy) {
   gitBranchPreview.value = undefined
@@ -1861,7 +1863,7 @@ async function saveGitRepo(current: () => boolean) {
       form.value.config.credentials = {}
     }
     if (!current()) return
-    if (gitAutomatic.value || props.dataSource.config?.git_sync || gitBranchChanged.value) {
+    if (gitReauthorization.value || gitAutomatic.value || props.dataSource.config?.git_sync || gitBranchChanged.value) {
       const result = await configureGitSync(id, gitSyncSettings(), current)
       if (result?.reconcile_failed && current()) MessagePlugin.warning(t('datasource.gitRepo.startFailed'))
     } else if (current() && name !== savedName) await updateDataSource(id, { name })
@@ -1889,7 +1891,7 @@ async function handleSubmit() {
       const sameUser = props.gitSessionGuard()
       const current = () => session === drawerSession && sameUser()
       if (!current()) return
-      const run = gitAutomatic.value && gitRunNow.value && !gitNeedsPreview.value
+      const run = !gitReauthorization.value && gitAutomatic.value && gitRunNow.value && !gitNeedsPreview.value
       const id = await saveGitRepo(current)
       if (!current()) return
       form.value.config.credentials = {}
@@ -2119,6 +2121,7 @@ const drawerTitle = computed(() =>
 const drawerDescription = computed(() => stepTitles.value[step.value] ?? '')
 
 const drawerConfirmText = computed(() => {
+  if (isGitRepo.value && gitReauthorization.value) return t('datasource.gitRepo.reauthorize')
   if (isGitRepo.value) return t(gitAutomatic.value && gitRunNow.value ? 'datasource.gitRepo.saveRun' : 'datasource.save')
   if (step.value === 3) {
     return isEdit.value ? t('datasource.save') : t('datasource.createAndSync')
@@ -2346,8 +2349,9 @@ const drawerConfirmText = computed(() => {
           </t-select>
           <t-checkbox v-model="gitDeletions" :disabled="gitBusy">{{ t('datasource.gitRepo.deletionPolicy') }}</t-checkbox>
           <p class="form-desc">{{ t('datasource.gitRepo.policyHint') }}</p>
-          <t-checkbox v-if="!gitNeedsPreview" v-model="gitRunNow" :disabled="gitBusy">{{ t('datasource.gitRepo.saveRun') }}</t-checkbox>
+          <t-checkbox v-if="!gitNeedsPreview && !gitReauthorization" v-model="gitRunNow" :disabled="gitBusy">{{ t('datasource.gitRepo.saveRun') }}</t-checkbox>
         </template>
+        <p v-if="gitReauthorization" class="form-desc">{{ t('datasource.gitRepo.authFailed') }}</p>
         <t-checkbox v-model="form.config.settings.snapshot_authorized" :disabled="gitBusy">
           {{ t('datasource.gitRepo.authorize') }}
         </t-checkbox>

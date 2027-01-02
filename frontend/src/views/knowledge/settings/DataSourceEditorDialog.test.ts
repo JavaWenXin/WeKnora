@@ -1570,3 +1570,13 @@ test('Git scope removal requires confirmation after listing the impacted paths',
     assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
   } finally { f.close() }
 })
+
+test('Git reauthorization saves explicit consent once without issuing another sync', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    f.props.dataSource.error_message = 'git_authorization_failed'
+    f.vm.gitAutomatic = true
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['configureGitSync'])
+  } finally { f.close() }
+})

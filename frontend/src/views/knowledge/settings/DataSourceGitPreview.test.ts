@@ -1165,3 +1165,28 @@ test('guard approval covers the entire snapshot across pages', async t => {
   await ui.button('confirmDisable').onClick()
   assert.deepEqual(writes, ['all_guarded'])
 })
+
+test('Git authorization pause replaces sync and resume with reauthorization', async t => {
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'paused', knowledge_base_id: 's',
+      error_message: 'git_authorization_failed' }],
+  }, { admin: true })
+  await flush()
+  assert.match(ui.text(), /gitRepo.reauthorize/)
+  assert.doesNotMatch(ui.text(), /datasource.syncNow|datasource.resume/)
+  await ui.control('t-dropdown-item', 0).onClick()
+  await nextTick()
+  assert.equal(ui.control('./DataSourceEditorDialog.vue')['data-source'].id, 'git')
+})
+
+test('Git retry shows its due time and keeps the last successful sync visible', async t => {
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'active', knowledge_base_id: 's',
+      last_sync_at: '2027-01-01T00:00:00Z', error_message: 'git_retry_pending',
+      last_sync_result: { retry: { at: '2027-01-02T01:00:00Z', count: 2 } } }],
+  }, { admin: true })
+  await flush()
+  assert.match(ui.text(), /gitRepo.nextRetry/)
+  assert.ok(ui.text().includes(new Date('2027-01-02T01:00:00Z').toLocaleString()))
+  assert.ok(ui.text().includes(new Date('2027-01-01T00:00:00Z').toLocaleString()))
+})

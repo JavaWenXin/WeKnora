@@ -721,6 +721,9 @@ func (s *DataSourceService) ResumeDataSource(ctx context.Context, id string) err
 	if err != nil {
 		return err
 	}
+	if ds.Type == types.ConnectorTypeGitRepo && ds.ErrorMessage == apprepo.GitAuthorizationFailed {
+		return datasource.ErrDataSourceNotFound
+	}
 	resumeGit := false
 	if ds.Type == types.ConnectorTypeGitRepo {
 		if err := checkGitManual(ds); err != nil {

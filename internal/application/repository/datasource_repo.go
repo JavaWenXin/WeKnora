@@ -530,6 +530,14 @@ func (r *DataSourceRepository) PatchSyncSettings(
 			values[field] = ds.ConflictStrategy
 		case "sync_deletions":
 			values[field] = ds.SyncDeletions
+		case "git_reauthorize":
+			query = query.Where("type=? AND status=? AND error_message=? AND updated_at=?", types.ConnectorTypeGitRepo, types.DataSourceStatusPaused, GitAuthorizationFailed, ds.UpdatedAt)
+			values["error_message"] = ""
+			values["status"] = types.DataSourceStatusActive
+			values["last_sync_result"] = types.JSON(`{}`)
+			if string(ds.Config) == string(expectedConfig) {
+				values["updated_at"] = ds.UpdatedAt
+			}
 		case "config":
 			values[field] = ds.Config
 			// Config includes credentials and connector settings. Refuse to replace
