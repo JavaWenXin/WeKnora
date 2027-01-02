@@ -41,6 +41,9 @@ func (p *GitPreview) CanDisable() bool {
 }
 
 func (p *GitPreview) DisableSelection(paths []string) ([]GitChange, error) {
+	if p != nil && p.Guarded && len(paths) != p.Counts[GitPendingDisable] {
+		return nil, ErrGitPreviewInvalid
+	}
 	if len(paths) == 0 || !p.CanDisable() || len(paths) > p.Counts[GitPendingDisable] {
 		return nil, ErrGitPreviewInvalid
 	}
@@ -58,4 +61,8 @@ func (p *GitPreview) DisableSelection(paths []string) ([]GitChange, error) {
 		return nil, ErrGitPreviewInvalid
 	}
 	return changes, nil
+}
+
+func GitDisableRequiresApproval(planned, enabled int) bool {
+	return planned > 0 && (planned >= enabled || planned >= 10 && planned*10 >= enabled*3)
 }

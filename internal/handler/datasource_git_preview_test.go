@@ -155,9 +155,10 @@ func TestGitPreviewHTTP(t *testing.T) {
 	path := "/git/previews/" + p.ID
 	require.Contains(t, call("GET", path+"?page=2&page_size=1", "", 200), "b.md")
 	require.Contains(t, call("GET", path, "", 200), `"page_size":50`)
-	for _, body := range []string{`{}`, `{"confirm_removal":true}`, `{"paths":null}`, `{"paths":[]}`, `{"paths":["../a.md"]}`, `{"paths":["a.md","a.md"]}`, `{"paths":["a.md"],"paths":["b.md"]}`, `{"paths":["a.md"],"user_id":"u"}`} {
+	for _, body := range []string{`{}`, `{"confirm_removal":true}`, `{"all_guarded":false}`, `{"all_guarded":true,"paths":[]}`, `{"paths":null}`, `{"paths":[]}`, `{"paths":["../a.md"]}`, `{"paths":["a.md","a.md"]}`, `{"paths":["a.md"],"paths":["b.md"]}`, `{"paths":["a.md"],"user_id":"u"}`} {
 		call("POST", path+"/disable", body, 400)
 	}
+	call("POST", path+"/disable", `{"all_guarded":true}`, 409)
 	call("POST", path+"/disable", `{"paths":["a.md"]}`, 409)
 	call("POST", path+"/confirm", `{"include":["b.md"]}`, 400)
 	responses := make(chan *httptest.ResponseRecorder, 2)

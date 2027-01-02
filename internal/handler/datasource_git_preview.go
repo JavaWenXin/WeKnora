@@ -122,13 +122,33 @@ func (h *DataSourceHandler) RetryGit(c *gin.Context) {
 }
 
 func (h *DataSourceHandler) DisableGit(c *gin.Context) {
-	// 只接受一个 paths 字段，避免重复字段覆盖管理员选择。
 	d := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10))
 	token := func(want any) bool { v, err := d.Token(); return err == nil && v == want }
 	var paths []string
-	if !token(json.Delim('{')) || !token("paths") || d.Decode(&paths) != nil || !token(json.Delim('}')) || d.Decode(new(any)) != io.EOF {
+	if !token(json.Delim('{')) {
 		gitPreviewError(c, datasource.ErrInvalidConfig)
 		return
+	}
+	field, err := d.Token()
+	if err != nil || !(field == "paths" && d.Decode(&paths) == nil || field == "all_guarded" && token(true)) || !token(json.Delim('}')) || d.Decode(new(any)) != io.EOF {
+		gitPreviewError(c, datasource.ErrInvalidConfig)
+		return
+	}
+	if field == "all_guarded" {
+		p, err := h.service.GetGitPreview(c.Request.Context(), c.Param("id"), c.Param("previewID"))
+		if err != nil {
+			gitPreviewError(c, err)
+			return
+		}
+		if !p.Guarded || !p.CanDisable() {
+			gitPreviewError(c, types.ErrGitPreviewInvalid)
+			return
+		}
+		for _, change := range p.Changes {
+			if change.Kind == types.GitPendingDisable {
+				paths = append(paths, change.Path)
+			}
+		}
 	}
 	task, err := h.service.DisableGit(c.Request.Context(), c.Param("id"), c.Param("previewID"), paths)
 	if err != nil {

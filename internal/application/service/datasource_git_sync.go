@@ -132,9 +132,20 @@ func (s *DataSourceService) previewGitSettings(ctx context.Context, change *gitS
 	if policy := change.config.GitSync; policy != nil {
 		include, exclude = policy.Include, policy.Exclude
 	}
-	p, err := s.computeGitSourcePreview(ctx, ds.ID, include, exclude, nil, change)
+	p, err := s.computeGitSourcePreview(ctx, ds.ID, include, exclude, nil, change, false)
 	if err != nil {
 		return nil, err
+	}
+	if change.rulesChanged && !change.branchChanged {
+		rules, err := gitrepo.CompileRules(include, exclude)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range p.Changes {
+			if c.Kind == types.GitPendingDisable && !rules.Match(c.Path) {
+				p.ScopeRemoved = append(p.ScopeRemoved, c.Path)
+			}
+		}
 	}
 	p.Confirmable = false
 	p.DisableVersion = 0
@@ -178,6 +189,16 @@ func (s *DataSourceService) ConfigureGitSync(ctx context.Context, id string, req
 	if err != nil {
 		return nil, err
 	}
+	var scope *types.GitPreview
+	if change.rulesChanged && !change.branchChanged && req.PreviewID == "" {
+		fresh, err := s.previewGitSettings(ctx, change)
+		if err != nil {
+			return nil, err
+		}
+		if len(fresh.ScopeRemoved) > 0 {
+			return nil, types.ErrGitPreviewInvalid
+		}
+	}
 	if change.branchChanged || change.rulesChanged && req.PreviewID != "" {
 		if req.PreviewID == "" {
 			return nil, types.ErrGitPreviewInvalid
@@ -190,9 +211,12 @@ func (s *DataSourceService) ConfigureGitSync(ctx context.Context, id string, req
 		if err != nil {
 			return nil, err
 		}
-		if saved.Confirmable || saved.ConfigVersion != fresh.ConfigVersion || saved.BindingVersion != fresh.BindingVersion ||
+		if !slices.Equal(saved.ScopeRemoved, fresh.ScopeRemoved) || saved.Confirmable || saved.ConfigVersion != fresh.ConfigVersion || saved.BindingVersion != fresh.BindingVersion ||
 			saved.SHA != fresh.SHA || saved.RulesDigest != fresh.RulesDigest || !slices.Equal(saved.Changes, fresh.Changes) {
 			return nil, types.ErrGitPreviewInvalid
+		}
+		if len(saved.ScopeRemoved) > 0 {
+			scope = saved
 		}
 	}
 	ds := change.original
@@ -207,10 +231,24 @@ func (s *DataSourceService) ConfigureGitSync(ctx context.Context, id string, req
 	if change.updated.Name != ds.Name {
 		fields = append(fields, "name")
 	}
-	if err := s.dsRepo.PatchSyncSettings(ctx, change.updated, ds.Config, fields); err != nil {
+	if scope != nil {
+		store, ok := s.dsRepo.(interface {
+			ApplyGitScope(context.Context, *types.DataSource, *types.DataSource, []string, *types.GitPreview, func([]types.GitBinding) string) error
+		})
+		if !ok {
+			return nil, errGitBindings
+		}
+		err = store.ApplyGitScope(ctx, ds, change.updated, fields, scope, gitDigest[types.GitBinding])
+	} else {
+		err = s.dsRepo.PatchSyncSettings(ctx, change.updated, ds.Config, fields)
+	}
+	if err != nil {
 		return nil, err
 	}
 	recordKBActivity(ctx, s.audit, ds.TenantID, ds.KnowledgeBaseID, types.AuditActionDataSourceUpdated, "data_source", id, types.AuditOutcomeSuccess, map[string]any{"type": ds.Type, "changed_fields": append([]string{"git_sync"}, fields[1:]...)})
+	if !reauthorize && scope != nil && scope.Counts[types.GitAdded]+scope.Counts[types.GitUpdated]+scope.Counts[types.GitRestore] == 0 {
+		return change.config.GitSync, nil
+	}
 	if change.branchChanged || change.rulesChanged || reauthorize && change.config.GitSync != nil {
 		if _, _, err := s.ReconcileGit(ctx, id); err != nil {
 			return change.config.GitSync, types.ErrGitReconcileAfterSave
@@ -233,11 +271,11 @@ func (s *DataSourceService) publishGitSnapshot(ctx context.Context, ds *types.Da
 	if err := reader.CheckGitPreviewMember(ctx, ds.TenantID, cfg.GitSync.AuthorizedBy); err != nil {
 		return nil, err
 	}
-	p, err := s.computeGitPreview(ctx, id, cfg.GitSync.Include, cfg.GitSync.Exclude)
+	p, err := s.computeGitSourcePreview(ctx, id, cfg.GitSync.Include, cfg.GitSync.Exclude, nil, nil, true)
 	if err != nil {
 		return nil, err
 	}
-	if p.SHA != sha || p.ConfigVersion != version || p.ConfigVersion != gitrepo.ConfigVersion(ds, utils.GetMaxFileSize()) || p.Counts[types.GitRestore] > 0 {
+	if p.SHA != sha || p.ConfigVersion != version || p.ConfigVersion != gitrepo.ConfigVersion(ds, utils.GetMaxFileSize()) {
 		return nil, types.ErrGitPreviewInvalid
 	}
 	store, ok := s.dsRepo.(gitScheduleStore)
@@ -247,11 +285,13 @@ func (s *DataSourceService) publishGitSnapshot(ctx context.Context, ds *types.Da
 	if err := store.CheckGitActor(ctx, ds, cfg.GitSync.AuthorizedBy, 0); err != nil {
 		return nil, err
 	}
-	p.Automatic = true
 	if _, err := s.saveGitPreview(ctx, p); err != nil {
 		return nil, err
 	}
-	task, err := s.PublishGit(ctx, id, p.ID, false)
+	disable := slices.ContainsFunc(p.Changes, func(c types.GitChange) bool {
+		return c.Kind == types.GitPendingDisable && c.Reason == "disable_after_index"
+	})
+	task, err := s.PublishGit(ctx, id, p.ID, disable)
 	if err == nil && p.RewrittenFrom != "" {
 		recordKBActivity(ctx, s.audit, ds.TenantID, ds.KnowledgeBaseID, types.AuditActionDataSourceSyncStarted, "data_source", id, types.AuditOutcomeSuccess, map[string]any{"event": "git_history_rewritten", "previous_sha": p.RewrittenFrom, "sha": p.SHA, "task_id": task.ID})
 	}

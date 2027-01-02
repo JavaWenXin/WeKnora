@@ -1284,7 +1284,7 @@ const gitInputReady = computed(() => {
 })
 
 const gitReady = computed(() => gitInputReady.value && (!gitNeedsPreview.value ||
-  (gitBranchPreview.value?.id && (!gitBranchChanged.value || gitBranchConfirmed.value))))
+  (gitBranchPreview.value?.id && ((!gitBranchChanged.value && !gitBranchPreview.value.scope_removed?.length) || gitBranchConfirmed.value))))
 
 function gitSyncSettings() {
   const { branch, snapshot_authorized } = gitSettings()
@@ -2363,7 +2363,13 @@ const drawerConfirmText = computed(() => {
           <div v-if="gitBranchPreview" class="form-desc">
             <code>{{ gitBranchPreview.sha }}</code>
             <div v-for="(count, kind) in gitBranchPreview.counts" :key="kind">{{ t(`datasource.gitRepo.${kind}`) }} {{ count }}</div>
-            <t-checkbox v-if="gitBranchChanged" v-model="gitBranchConfirmed" :disabled="gitBusy">{{ t('datasource.gitRepo.confirmBranch') }}</t-checkbox>
+            <template v-if="gitBranchPreview.scope_removed?.length">
+              <ul style="max-height: 14rem; overflow: auto; overflow-wrap: anywhere">
+                <li v-for="path in gitBranchPreview.scope_removed" :key="path"><code dir="auto">{{ path }}</code></li>
+              </ul>
+              <t-checkbox v-model="gitBranchConfirmed" :disabled="gitBusy">{{ t('datasource.gitRepo.confirmScope', { count: gitBranchPreview.scope_removed.length }) }}</t-checkbox>
+            </template>
+            <t-checkbox v-else-if="gitBranchChanged" v-model="gitBranchConfirmed" :disabled="gitBusy">{{ t('datasource.gitRepo.confirmBranch') }}</t-checkbox>
           </div>
         </template>
         <p v-else-if="!gitAutomatic" class="form-desc">{{ t('datasource.gitRepo.preview') }}</p>

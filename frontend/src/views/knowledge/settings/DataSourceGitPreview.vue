@@ -52,7 +52,8 @@ const rules = computed(() => ({
 const previewTooLarge = computed(() => exceedsRequestLimit(rules.value))
 const disableTooLarge = computed(() => exceedsRequestLimit({ paths: [...selected.value] }))
 const canSubmit = computed(() => verifyingPage.value === undefined && retryOrdinal.value === undefined && !busy.value && !!preview.value)
-const canDisable = computed(() => canSubmit.value && disableMode.value && !expired.value && selected.value.size > 0 && !disableTooLarge.value)
+const disableCount = computed(() => preview.value?.guarded ? preview.value.counts.pending_disable || 0 : selected.value.size)
+const canDisable = computed(() => canSubmit.value && disableMode.value && !expired.value && disableCount.value > 0 && !disableTooLarge.value)
 const canConfirm = computed(() => canSubmit.value && !disableMode.value && !blocked.value &&
   (!preview.value?.counts.pending_disable || removal.value))
 let generation = 0
@@ -217,6 +218,7 @@ async function retryFile(row: GitTaskResult) {
 }
 
 function changeReason(change: GitChange) {
+  if (change.kind === 'renamed') return undefined
   if (change.reason !== 'restore') return change.reason
   return change.kind === 'updated' ? 'restoreUpdated' : undefined
 }
@@ -307,7 +309,7 @@ function confirm() {
     expired.value = true
     return
   }
-  const paths = reviewing.value ? [...selected.value] : undefined
+  const paths = reviewing.value ? (snapshot.guarded ? 'all_guarded' : [...selected.value]) : undefined
   return run('confirm', current => paths
     ? disableGit(props.sourceId, snapshot.id, paths, current)
     : confirmGit(props.sourceId, snapshot.id, removal.value, true, current), result => {
@@ -398,7 +400,7 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: (curre
       <div v-if="preview.unmatched_exclude?.length">{{ t('datasource.gitRepo.unmatchedExclude') }} {{ preview.unmatched_exclude.join(', ') }}</div>
       <div :key="preview.page" class="changes">
         <div v-for="change in preview.changes" :key="change.path" class="change">
-          <t-checkbox v-if="disableMode && change.kind === 'pending_disable' && change.reason === 'outside_selection'"
+          <t-checkbox v-if="disableMode && !preview.guarded && change.kind === 'pending_disable' && change.reason === 'outside_selection'"
             :modelValue="selected.has(change.path)" :disabled="!!busy || expired || reviewing"
             @update:modelValue="selectPath(change.path, $event === true)">
             <code dir="auto">{{ change.path }}</code>
@@ -419,14 +421,15 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: (curre
         :total="preview.total" :show-page-size="false" :disabled="!!busy || reviewing" theme="simple" @current-change="changePage" />
 
       <template v-if="disableMode">
+        <div v-if="preview.guarded" role="alert">{{ t('datasource.gitRepo.approval_required') }}</div>
         <div v-if="expired" role="alert">{{ t('datasource.gitRepo.expired') }}</div>
         <div v-if="disableTooLarge" role="alert">{{ t('datasource.gitRepo.disableTooLarge') }}</div>
-        <div class="hint">{{ t('datasource.gitRepo.disableSelection', { count: selected.size }) }}</div>
+        <div class="hint">{{ t('datasource.gitRepo.disableSelection', { count: disableCount }) }}</div>
         <t-button v-if="!reviewing" theme="danger" variant="outline" :disabled="!canDisable" @click="reviewDisable">
           {{ t('datasource.gitRepo.reviewDisable') }}
         </t-button>
         <div v-else role="status">
-          {{ t('datasource.gitRepo.disableWarning', { count: selected.size }) }}
+          {{ t('datasource.gitRepo.disableWarning', { count: disableCount }) }}
           <ul class="changes">
             <li v-for="path in selected" :key="path"><code dir="auto">{{ path }}</code></li>
           </ul>
@@ -467,7 +470,7 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: (curre
         </div>
         <div :key="details.page" class="changes">
           <div v-for="row in rows" :key="row.path" class="change">
-            <code dir="auto">{{ row.path }}</code>
+            <code dir="auto"><template v-if="row.previous_path">{{ row.previous_path }} → </template>{{ row.path }}</code>
             <span>{{ t(`datasource.gitRepo.${row.kind}`) }} · {{ t(`datasource.gitRepo.${resultStatus(row)}`) }}</span>
             <span v-if="changeReason(row)">{{ t(`datasource.gitRepo.${changeReason(row)}`) }}</span>
             <div v-if="row.kind === 'pending_disable' && row.status === 'failed' && !row.retryable" class="recovery">

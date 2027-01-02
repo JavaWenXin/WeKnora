@@ -116,6 +116,9 @@ func (s *DataSourceService) GetGitTask(ctx context.Context, id, preview string, 
 	for i := range v.Results {
 		r := &v.Results[i]
 
+		if r.Reason == "disable_after_index" && (t.Status == "failed" || t.Status == "partial") {
+			r.Reason = "index_unverified"
+		}
 		r.RetrievalInterrupted = r.Status != "completed" && (r.Reason == "target_missing" || r.Reason == "target_unhealthy" || r.Kind == types.GitConflict && r.RepairTarget() || r.PublishedSHA != "" && (r.IntentID != "" || r.Status == "uncertain"))
 	}
 	return v, nil

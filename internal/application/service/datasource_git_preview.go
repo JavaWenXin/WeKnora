@@ -169,10 +169,10 @@ func validateGitBindings(rows []types.GitBinding) ([]types.GitBinding, error) {
 }
 
 func (s *DataSourceService) computeGitPreview(ctx context.Context, id string, include, exclude []string, separate ...string) (*types.GitPreview, error) {
-	return s.computeGitSourcePreview(ctx, id, include, exclude, separate, nil)
+	return s.computeGitSourcePreview(ctx, id, include, exclude, separate, nil, false)
 }
 
-func (s *DataSourceService) computeGitSourcePreview(ctx context.Context, id string, include, exclude, separate []string, change *gitSettingsChange) (*types.GitPreview, error) {
+func (s *DataSourceService) computeGitSourcePreview(ctx context.Context, id string, include, exclude, separate []string, change *gitSettingsChange, automatic bool) (*types.GitPreview, error) {
 	in, out, rules, err := previewRules(include, exclude)
 	if err != nil {
 		return nil, err
@@ -237,10 +237,10 @@ func (s *DataSourceService) computeGitSourcePreview(ctx context.Context, id stri
 	if err != nil {
 		return nil, err
 	}
-	return buildGitPreview(ctx, ds, in, out, limit, m, previous, docs, separate)
+	return buildGitPreview(ctx, ds, in, out, limit, m, previous, docs, separate, automatic)
 }
 
-func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string, limit int64, m gitrepo.ManifestResult, previous []types.GitBinding, docs types.GitDocuments, separate []string) (*types.GitPreview, error) {
+func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string, limit int64, m gitrepo.ManifestResult, previous []types.GitBinding, docs types.GitDocuments, separate []string, automatic bool) (*types.GitPreview, error) {
 	preview := &types.GitPreview{
 		PublicationVersion: 1, CreateSeparate: append([]string(nil), separate...),
 		TenantID:         ds.TenantID,
@@ -315,6 +315,9 @@ func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string
 	preview.Confirmable = !preview.ZeroMatches
 	if disableReady && preview.Counts[types.GitPendingDisable] > 0 {
 		preview.DisableVersion = 1
+	}
+	if err := planGitVisibility(ds, preview, byPath, docs, automatic); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -391,7 +394,7 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 	if err != nil || task != nil {
 		return task, err
 	}
-	if !time.Now().Before(p.ExpiresAt) || !p.Confirmable || p.ZeroMatches {
+	if !time.Now().Before(p.ExpiresAt) || !p.Confirmable || p.ZeroMatches && !p.Automatic {
 		return nil, types.ErrGitPreviewInvalid
 	}
 	if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval && !p.Automatic {
@@ -482,7 +485,7 @@ func (s *DataSourceService) verifyGitSnapshot(ctx context.Context, id string, p 
 			if err != nil {
 				return err
 			}
-			current, err := buildGitPreview(ctx, ds, in, out, limit, m, previous, docs, p.CreateSeparate)
+			current, err := buildGitPreview(ctx, ds, in, out, limit, m, previous, docs, p.CreateSeparate, p.Automatic)
 			if err != nil {
 				return err
 			}

@@ -103,6 +103,7 @@ type GitPreviewTask struct {
 const GitProcessingVersion = "markdown-v1"
 
 const (
+	GitRenamed        = "renamed"
 	GitAdded          = "added"
 	GitUpdated        = "updated"
 	GitRestore        = "restore"
@@ -135,7 +136,7 @@ type GitDocuments struct {
 	ByID          map[string]GitDocument
 }
 type GitDocument struct {
-	Disabled, IndexReady, Rebuildable                               bool
+	Enabled, Disabled, IndexReady, Rebuildable                      bool
 	EditedChunks, ManuallyEdited, Healthy                           bool
 	Channel, PublishedSHA, BlobID, SourceURL, RepoURL, Branch, Path string
 	SourceID, ExternalID, FileHash, FileName                        string
@@ -143,6 +144,8 @@ type GitDocument struct {
 }
 
 type GitBinding struct {
+	DisableApprovalPending                       bool   `json:"disable_approval_pending,omitempty" gorm:"-"`
+	AutoDisabled                                 bool   `json:"auto_disabled,omitempty" gorm:"-"`
 	DisabledTaskID                               string `json:"disabled_task_id,omitempty" gorm:"-"`
 	FingerprintVerified                          bool   `json:"-" gorm:"-"`
 	SourceURL                                    string
@@ -159,6 +162,7 @@ type GitBinding struct {
 }
 
 type GitChange struct {
+	PreviousPath   string `json:"previous_path,omitempty"`
 	RestoreTaskID  string `json:"restore_task_id,omitempty"`
 	RecoveryTaskID string `json:"recovery_task_id,omitempty"`
 	FileHash       string `json:"file_hash,omitempty"`
@@ -178,6 +182,8 @@ type GitCommit struct {
 }
 
 type GitPreview struct {
+	ScopeRemoved        []string    `json:"scope_removed,omitempty"`
+	Guarded             bool        `json:"guarded,omitempty"`
 	BranchScope         string      `json:"branch_scope,omitempty"`
 	History             []GitCommit `json:"history,omitempty"`
 	RewrittenFrom       string      `json:"rewritten_from,omitempty"`

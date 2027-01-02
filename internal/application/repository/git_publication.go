@@ -18,6 +18,7 @@ import (
 )
 
 type gitPublication struct {
+	DisableApprovalPending                                           bool   `gorm:"<-:update"`
 	DisabledTaskID                                                   string `gorm:"<-:update"`
 	SourceURL                                                        string
 	TargetVersion                                                    string
@@ -94,7 +95,7 @@ func gitDocuments(db *gorm.DB, tenant uint64, kb string, preserveTags bool) (typ
 		}
 		docs.ByID[k.ID] = types.GitDocument{
 			SourceID: m.Source, ExternalID: m.External, FileName: k.FileName, FileHash: k.FileHash, UpdatedAt: k.UpdatedAt,
-			EditedChunks: k.EditedChunks, ManuallyEdited: k.ManuallyEdited, Healthy: k.Healthy && k.EnableStatus == "enabled", Disabled: k.EnableStatus == "disabled", IndexReady: k.Healthy, Rebuildable: k.Rebuildable, Channel: k.Channel,
+			EditedChunks: k.EditedChunks, ManuallyEdited: k.ManuallyEdited, Healthy: k.Healthy && k.EnableStatus == "enabled", Enabled: k.EnableStatus == "enabled", Disabled: k.EnableStatus == "disabled", IndexReady: k.Healthy, Rebuildable: k.Rebuildable, Channel: k.Channel,
 			PublishedSHA: m.PublishedSHA, BlobID: m.BlobID, SourceURL: m.SourceURL, RepoURL: m.RepoURL, Branch: m.Branch, Path: m.Path,
 		}
 		if m.External != "" {
@@ -349,6 +350,9 @@ func (r *DataSourceRepository) finishGitPath(ctx context.Context, c types.GitCla
 			}
 			if err := saveGitBinding(tx, ds, pub, knowledgeID, values); err != nil {
 				return err
+			}
+			if pub.DisableApprovalPending {
+				values["disable_approval_pending"] = false
 			}
 			values["knowledge_id"], values["file_hash"], values["published_sha"] = knowledgeID, pub.IntentHash, pub.IntentSHA
 		}

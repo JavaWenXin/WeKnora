@@ -34,7 +34,7 @@ func (r *DataSourceRepository) GitDisableSnapshot(ctx context.Context, id string
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := authorizeGitActor(ctx, tx, ds, p, t.APIKeyID); err != nil {
+	if err := authorizeGitDisable(ctx, tx, ds, p, t.APIKeyID); err != nil {
 		return nil, nil, err
 	}
 	return p, t, nil
@@ -74,8 +74,13 @@ func (r *DataSourceRepository) ApplyGitDisable(ctx context.Context, p *types.Git
 		if !reflect.DeepEqual(current, p) || !reflect.DeepEqual(task, t) || t.Status != "queued" || t.CommitSHA != p.SHA {
 			return types.ErrGitPreviewInvalid
 		}
-		if err := authorizeGitActor(ctx, tx, ds, p, t.APIKeyID); err != nil {
+		if err := authorizeGitDisable(ctx, tx, ds, p, t.APIKeyID); err != nil {
 			return err
+		}
+		if p.Guarded {
+			if err := authorizeGitVisibility(ctx, tx, ds, p); err != nil {
+				return err
+			}
 		}
 		items, err := disableItems(tx, p, t)
 		if err != nil {
@@ -118,7 +123,11 @@ func (r *DataSourceRepository) ApplyGitDisable(ctx context.Context, p *types.Git
 				return err
 			}
 		}
-		result := tx.Table("git_disable_items").Where("task_id=? AND status='queued'", t.ID).Updates(map[string]any{"status": "disabled", "disabled_at": time.Now().UTC()})
+		reason := "manual_disable"
+		if p.Guarded {
+			reason = "source_deleted"
+		}
+		result := tx.Table("git_disable_items").Where("task_id=? AND status='queued'", t.ID).Updates(map[string]any{"status": "disabled", "reason": reason, "disabled_at": time.Now().UTC()})
 		if result.Error != nil {
 			return result.Error
 		}
@@ -156,7 +165,7 @@ func retryGitDisable(ctx context.Context, tx *gorm.DB, ds *types.DataSource, sco
 	if has != (t.APIKeyID != 0) || has && key.KeyID != t.APIKeyID || types.AuthorizeTenantAPIKeyKnowledgeBases(ctx, ds.KnowledgeBaseID) != nil {
 		return nil, types.ErrGitClaimInvalid
 	}
-	if err := authorizeGitActor(ctx, tx, ds, p, t.APIKeyID); err != nil {
+	if err := authorizeGitDisable(ctx, tx, ds, p, t.APIKeyID); err != nil {
 		return nil, err
 	}
 	items, err := disableItems(tx, p, t)

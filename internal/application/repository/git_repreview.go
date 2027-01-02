@@ -16,6 +16,25 @@ func gitPreviewDocuments(ctx context.Context, tx *gorm.DB, ds *types.DataSource,
 	if err != nil || len(docs.External) == 0 {
 		return docs, err
 	}
+	if preserveGitTags(ds) {
+		byPath := make(map[string]*types.GitBinding, len(bindings))
+		for i := range bindings {
+			b := &bindings[i]
+			if b.Owned {
+				b.FingerprintVerified = false
+				byPath[b.Path] = b
+			}
+		}
+		scope := &types.GitPreview{TenantID: ds.TenantID, KnowledgeBaseID: ds.KnowledgeBaseID, DataSourceID: ds.ID}
+		if err := verifiedGitPublications(tx, scope, func(name, sha string, version uint64) error {
+			if b := byPath[name]; b != nil && b.PublishedSHA == sha && b.Version == version {
+				b.FingerprintVerified = true
+			}
+			return nil
+		}); err != nil {
+			return docs, err
+		}
+	}
 	user := types.CallerFromContext(ctx).UserID
 	var candidates []struct{ TaskID, KnowledgeID, ExternalID string }
 	err = tx.Table("git_publish_results r").Select("r.task_id,r.knowledge_id,r.external_id").

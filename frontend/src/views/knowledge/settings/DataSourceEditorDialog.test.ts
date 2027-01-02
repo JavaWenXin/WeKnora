@@ -1554,6 +1554,23 @@ test('Git scope edit shows impact before saving and starts one reconciliation', 
   } finally { f.close() }
 })
 
+test('Git scope removal requires confirmation after listing the impacted paths', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    f.props.dataSource.config.git_sync = { mode: 'automatic', include: ['**'], exclude: [] }
+    f.vm.gitAutomatic = true
+    f.vm.gitInclude = 'docs/'
+    f.vm.form.config.settings.snapshot_authorized = true
+    await f.vm.previewGitBranch()
+    f.vm.gitBranchPreview.scope_removed = ['old.md']
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings'])
+    f.vm.gitBranchConfirmed = true
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
+  } finally { f.close() }
+})
+
 test('Git reauthorization saves explicit consent once without issuing another sync', async () => {
   const f = await fixture({ type: 'git_repo', settings: gitSettings })
   try {
