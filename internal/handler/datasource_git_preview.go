@@ -89,6 +89,19 @@ func (h *DataSourceHandler) GetGitPreview(c *gin.Context) {
 	writeGitPreview(c, p, err, page, size)
 }
 
+func (h *DataSourceHandler) GitHistory(c *gin.Context) {
+	page, size, ok := gitPage(c)
+	if !ok {
+		return
+	}
+	view, err := h.service.GitHistory(c.Request.Context(), c.Param("id"), page, size)
+	if err != nil {
+		gitPreviewError(c, err)
+		return
+	}
+	c.JSON(200, view)
+}
+
 func (h *DataSourceHandler) GetGitTask(c *gin.Context) {
 	page, size, ok := gitPage(c)
 	if !ok {

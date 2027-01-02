@@ -3,11 +3,11 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useGitSession } from './useGitSession'
 import {
-  confirmGit, reconcileGit, disableGit, getGitPreview, getGitTask, getLatestGitTask, previewGit, retryGitTask,
+  getGitHistory, type GitHistory, confirmGit, reconcileGit, disableGit, getGitPreview, getGitTask, getLatestGitTask, previewGit, retryGitTask,
   type GitSyncPolicy, type GitChange, type GitPreview, type GitPreviewTask, type GitTaskResult, type GitTaskView,
 } from '@/api/datasource'
 
-const props = defineProps<{ sourceId: string; policy?: GitSyncPolicy; generatedPreview?: string }>()
+const props = defineProps<{ sourceId: string; policy?: GitSyncPolicy; generatedPreview?: string; initialAction?: string }>()
 const { t } = useI18n()
 const { available, identity, checkSession, sessionGuard } = useGitSession()
 const include = ref('')
@@ -104,7 +104,38 @@ function editRule(rule: 'include' | 'exclude', value: string) {
   resetPreview()
 }
 
+const history = ref<GitHistory>()
+const historyPage = ref(1)
+const loadingHistory = ref(false)
+const historyFailed = ref(false)
+let historyRequest = 0
+
+async function loadHistory(page: number) {
+  if (!checkSession()) return
+  const request = ++historyRequest
+  const current = sessionGuard()
+  loadingHistory.value = true
+  historyFailed.value = false
+  try {
+    const result = await getGitHistory(props.sourceId, page)
+    if (request !== historyRequest || !current()) return
+    history.value = result
+    historyPage.value = page
+  } catch (cause) {
+    if (request !== historyRequest || !current()) return
+    history.value = undefined
+    if (accessLost((cause as { $httpStatus?: number })?.$httpStatus)) clearSource()
+    historyFailed.value = true
+  } finally {
+    if (request === historyRequest) loadingHistory.value = false
+  }
+}
+
 function clearSource() {
+  historyRequest++
+  history.value = undefined
+  historyFailed.value = false
+  loadingHistory.value = false
   include.value = ''
   exclude.value = ''
   resetPreview()
@@ -115,7 +146,9 @@ watch([() => props.sourceId, identity, available], ([id, , allowed]) => {
   if (id && allowed) {
     include.value = props.policy?.include?.join('\n') || ''
     exclude.value = props.policy?.exclude?.join('\n') || ''
-    if (props.generatedPreview) {
+    if (props.initialAction === 'history') void loadHistory(1)
+    else if (props.initialAction === 'approval_required') createPreview([])
+    else if (props.generatedPreview) {
       include.value = '**'
       void run('preview', () => getGitPreview(id, props.generatedPreview!, 1), showPreview)
     } else loadTask(1)
@@ -133,6 +166,7 @@ const navigationDisabled = computed(() => loadingTask.value || confirming.value 
 function switchTask(previewId?: string) {
   if (navigationDisabled.value || !checkSession()) return
   resetTask()
+  history.value = undefined
   historyPreviewId.value = previewId
   return loadTask(1)
 }
@@ -454,6 +488,35 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: (curre
         </t-button>
       </template>
     </template>
+    <div v-if="historyFailed" role="alert">{{ t('datasource.gitRepo.failed') }}</div>
+    <section v-if="history" class="history">
+      <div v-if="!history.total" class="hint">{{ t('datasource.gitRepo.noHistory') }}</div>
+      <article v-for="entry in history.tasks" :key="entry.id">
+        <strong>{{ t(`datasource.gitRepo.${taskLabels[entry.status]}`) }}</strong>
+        · {{ entry.trigger ? t(entry.trigger === 'system' ? 'datasource.gitRepo.systemTrigger' : 'datasource.gitRepo.manualTrigger') : '—' }}
+        · {{ t('datasource.gitRepo.authorizedBy') }} {{ entry.authorized_by }}
+        <div>{{ new Date(entry.created_at).toLocaleString() }} → {{ entry.finished_at ? new Date(entry.finished_at).toLocaleString() : '—' }}
+          <span v-if="entry.finished_at"> · {{ Math.max(0, Date.parse(entry.finished_at) - Date.parse(entry.created_at)) / 1000 }} s</span>
+        </div>
+        <code>{{ entry.from_sha || '—' }} → {{ entry.sha }}</code>
+        <div v-if="entry.rewritten_from">{{ t('datasource.gitRepo.rewritten') }} {{ entry.rewritten_from }}</div>
+        <div class="counts">
+          <template v-for="(count, kind) in entry.counts" :key="kind">
+            <t-tag v-if="count">{{ t(`datasource.gitRepo.${kind}`) }} {{ count }}</t-tag>
+          </template>
+        </div>
+        <div class="counts">
+          <t-tag v-for="(count, status) in entry.results" :key="status" :theme="status === 'failed' ? 'danger' : 'default'">
+            {{ t(`datasource.gitRepo.${status === 'failed' ? 'taskFailed' : status}`) }} {{ count }}
+          </t-tag>
+          <t-button size="small" variant="outline" :disabled="navigationDisabled || loadingHistory" @click="switchTask(entry.preview_id)">
+            {{ t('datasource.gitRepo.viewTask') }}
+          </t-button>
+        </div>
+      </article>
+      <t-pagination v-if="history.total > 10" :current="historyPage" :total="history.total" :page-size="10"
+        :show-page-size="false" theme="simple" :disabled="loadingHistory" @current-change="loadHistory" />
+    </section>
     <template v-if="task">
       <div role="status">
         {{ t(`datasource.gitRepo.${taskLabels[task.status]}`) }}
@@ -504,6 +567,9 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: (curre
       {{ t('datasource.gitRepo.reconcile') }}
     </t-button>
     <div class="hint">{{ t(policy?.mode === 'automatic' ? 'datasource.gitRepo.reconcileAuto' : 'datasource.gitRepo.reconcileManual') }}</div>
+    <t-button variant="outline" :loading="loadingHistory" :disabled="navigationDisabled" @click="loadHistory(1)">
+      {{ t('datasource.gitRepo.history') }}
+    </t-button>
   </section>
 </template>
 
@@ -515,6 +581,8 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: (curre
   overflow-wrap: anywhere;
 }
 .git-preview > .t-button { justify-self: start; }
+.history article { padding: 12px 0; border-bottom: 1px solid var(--td-component-stroke); line-height: 1.7; }
+.history .counts { margin-top: 6px; }
 .patterns {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));

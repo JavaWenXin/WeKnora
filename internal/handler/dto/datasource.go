@@ -32,6 +32,7 @@ type DataSourceResponse struct {
 	SyncDeletions        bool                 `json:"sync_deletions" extensions:"x-agent"`
 	LastSyncAt           *time.Time           `json:"last_sync_at" extensions:"x-agent"`
 	LastSyncCursor       json.RawMessage      `json:"last_sync_cursor,omitempty"`
+	GitAlerts            []string             `json:"git_alerts,omitempty"`
 	LastSyncResult       json.RawMessage      `json:"last_sync_result,omitempty"`
 	ErrorMessage         string               `json:"error_message,omitempty"`
 	SyncLogRetentionDays int                  `json:"sync_log_retention_days"`
@@ -76,6 +77,10 @@ func NewDataSourceResponse(ds *types.DataSource) *DataSourceResponse {
 	result := json.RawMessage(ds.LastSyncResult)
 	if ds.Type == types.ConnectorTypeGitRepo && len(result) > 0 {
 		var state struct {
+			Retry *struct {
+				At    time.Time `json:"at"`
+				Count int       `json:"count"`
+			} `json:"retry,omitempty"`
 			CheckedAt    *time.Time `json:"checked_at,omitempty"`
 			Trigger      string     `json:"trigger,omitempty"`
 			AuthorizedBy string     `json:"authorized_by,omitempty"`
@@ -105,6 +110,7 @@ func NewDataSourceResponse(ds *types.DataSource) *DataSourceResponse {
 		SyncDeletions:        ds.SyncDeletions,
 		LastSyncAt:           ds.LastSyncAt,
 		LastSyncCursor:       json.RawMessage(ds.LastSyncCursor),
+		GitAlerts:            ds.GitAlerts,
 		LastSyncResult:       result,
 		ErrorMessage:         ds.ErrorMessage,
 		SyncLogRetentionDays: ds.SyncLogRetentionDays,

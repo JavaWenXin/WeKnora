@@ -16,6 +16,7 @@ type DataSourceService interface {
 	DisableGit(context.Context, string, string, []string) (*types.GitPreviewTask, error)
 	PublishGit(context.Context, string, string, bool) (*types.GitPreviewTask, error)
 	RetryGit(context.Context, string, string, int, int) (*types.GitPreviewTask, error)
+	GitHistory(context.Context, string, int, int) (*types.GitHistory, error)
 	GetGitTask(context.Context, string, string, int, int) (*types.GitTaskView, error)
 	ProcessGitPublication(context.Context, *asynq.Task) error
 	PreviewGit(ctx context.Context, id string, include, exclude []string, createSeparate ...string) (*types.GitPreview, error)

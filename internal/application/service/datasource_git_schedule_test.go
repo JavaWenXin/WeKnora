@@ -78,6 +78,20 @@ func TestGitScheduledCheck(t *testing.T) {
 	require.True(t, state.CheckedAt.Equal(now.Add(30*time.Minute)))
 	require.Equal(t, "system", state.Trigger)
 	require.Equal(t, "u", state.AuthorizedBy)
+	history, err := s.GitHistory(ctx, f.ds.ID, 1, 10)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, history.Total)
+	require.Len(t, history.Tasks, 1)
+	row := history.Tasks[0]
+	require.Equal(t, job.ID, row.ID)
+	require.Equal(t, "system", row.Trigger)
+	require.Equal(t, "u", row.AuthorizedBy)
+	require.Equal(t, previewBlob, row.SHA)
+	require.NotNil(t, row.FinishedAt)
+	require.Equal(t, 1, row.Counts[types.GitAdded])
+	require.Empty(t, history.Alerts)
+	_, err = s.GitHistory(types.WithCaller(ctx, types.Caller{TenantID: 2, UserID: "u", Role: types.TenantRoleAdmin}), f.ds.ID, 1, 10)
+	require.Error(t, err)
 }
 
 func TestGitSchedulePauseResume(t *testing.T) {
@@ -253,6 +267,10 @@ func TestGitTransientCheckBackoff(t *testing.T) {
 			var state types.GitCheckState
 			require.NoError(t, json.Unmarshal(ds.LastSyncResult, &state))
 			require.NotNil(t, state.Retry)
+			history, err := s.GitHistory(ctx, f.ds.ID, 1, 10)
+			require.NoError(t, err)
+			require.Empty(t, history.Tasks)
+			require.Empty(t, history.Alerts)
 			require.Equal(t, started.UTC(), state.CheckedAt)
 			require.Equal(t, time.Now().UTC().Add(delay), state.Retry.At)
 			time.Sleep(delay - time.Nanosecond)
@@ -269,6 +287,9 @@ func TestGitTransientCheckBackoff(t *testing.T) {
 		ds, err := s.GetDataSource(ctx, f.ds.ID)
 		require.NoError(t, err)
 		require.Equal(t, "git_retry_exhausted", ds.ErrorMessage)
+		history, err := s.GitHistory(ctx, f.ds.ID, 1, 10)
+		require.NoError(t, err)
+		require.Equal(t, []string{"git_retry_exhausted"}, history.Alerts)
 		c.resolve = nil
 		_, err = s.SyncGitNow(ctx, f.ds.ID)
 		require.NoError(t, err)
@@ -367,4 +388,30 @@ func TestGitPinnedCheckRetry(t *testing.T) {
 	task, err := s.GetGitTask(ctx, f.ds.ID, "", 1, 10)
 	require.NoError(t, err)
 	require.Equal(t, previewBlob, task.SHA)
+}
+
+func TestGitHistoryRetention(t *testing.T) {
+	s, f, ctx, _, _ := scheduleFixture(t)
+	first, err := s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, first.ID, "queued", "failed", "task_invalid", first.Generation))
+	_, second, err := s.ReconcileGit(ctx, f.ds.ID)
+	require.NoError(t, err)
+	now := time.Now().UTC().Truncate(time.Second).Add(24 * time.Hour)
+	cutoff := now.AddDate(0, 0, -90)
+	require.NoError(t, f.db.Exec("UPDATE git_preview_tasks SET created_at=?", cutoff.Add(-time.Hour)).Error)
+	require.NoError(t, f.db.Exec("UPDATE git_preview_tasks SET finished_at=? WHERE id=?", cutoff, first.ID).Error)
+	store := s.dsRepo.(*repository.DataSourceRepository)
+	require.NoError(t, store.CleanupGitHistory(ctx, now))
+	_, err = s.GetGitTask(ctx, f.ds.ID, first.PreviewID, 1, 10)
+	require.NoError(t, err)
+	require.NoError(t, store.CleanupGitHistory(ctx, now.Add(time.Second)))
+	_, err = s.GetGitTask(ctx, f.ds.ID, first.PreviewID, 1, 10)
+	require.Error(t, err)
+	history, err := s.GitHistory(ctx, f.ds.ID, 1, 10)
+	require.NoError(t, err)
+	require.Len(t, history.Tasks, 1)
+	require.Equal(t, second.ID, history.Tasks[0].ID)
+	require.Equal(t, "queued", history.Tasks[0].Status)
+	require.Equal(t, previewBlob, history.Tasks[0].FromSHA)
 }

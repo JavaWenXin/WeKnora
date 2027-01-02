@@ -584,3 +584,23 @@ func (h *gitPublicationStream) reparse(ctx context.Context, row types.GitPublish
 	}
 	return h.store.SetGitResult(ctx, row, "queued", h.task.Generation)
 }
+
+func (s *DataSourceService) GitHistory(ctx context.Context, id string, page, size int) (*types.GitHistory, error) {
+	if page < 1 || size < 1 || size > 100 || page > 1_000_000 {
+		return nil, datasource.ErrInvalidConfig
+	}
+	ds, err := s.readGitSource(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if ds.ID != id || ds.Type != types.ConnectorTypeGitRepo {
+		return nil, datasource.ErrDataSourceNotFound
+	}
+	store, ok := s.dsRepo.(interface {
+		GitHistory(context.Context, *types.DataSource, int, int) (*types.GitHistory, error)
+	})
+	if !ok {
+		return nil, errGitBindings
+	}
+	return store.GitHistory(ctx, ds, page, size)
+}

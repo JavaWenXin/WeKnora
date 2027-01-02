@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
@@ -142,6 +143,14 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 1)
 	review, err := s.PreviewGit(ctx, ds.ID, []string{"**"}, nil)
 	require.NoError(t, err)
+	cleanup := func() {
+		t.Helper()
+		require.NoError(t, s.dsRepo.(*repository.DataSourceRepository).CleanupGitHistory(ctx, time.Now().AddDate(0, 0, 91)))
+	}
+	cleanup()
+	history, err := s.GitHistory(ctx, ds.ID, 1, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"approval_required"}, history.Alerts)
 	readonly := types.WithCaller(ctx, types.Caller{TenantID: h.tenant.ID, UserID: "u", Role: types.TenantRoleViewer})
 	_, err = s.DisableGit(readonly, ds.ID, review.ID, []string{"atlas.md"})
 	require.Error(t, err)
@@ -153,6 +162,7 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	require.NoError(t, err)
 	process()
 	require.Empty(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body))
+	cleanup()
 	cache.entries = present
 	cache.head = strings.Repeat("a", 40)
 	_, err = s.SyncGitNow(ctx, ds.ID)
@@ -405,6 +415,7 @@ func TestGitGuardSurvivesOrdinaryPublication(t *testing.T) {
 	require.NoError(t, json.Unmarshal(state.LastSyncResult, &check))
 	require.NotNil(t, check.Retry)
 	require.Equal(t, pending.ID, check.Retry.TaskID)
+	require.NoError(t, s.dsRepo.(*repository.DataSourceRepository).CleanupGitHistory(ctx, time.Now().AddDate(0, 0, 91)))
 	require.NoError(t, s.CheckGitSchedules(t.Context(), check.Retry.At))
 	require.Len(t, h.queue.takeTasks(types.TypeGitPublication), 1)
 	require.NoError(t, h.db.Exec("UPDATE git_recovery SET lease_until='2000-01-01 00:00:00' WHERE task_id=?", pending.ID).Error)
@@ -433,6 +444,10 @@ func TestGitGuardSurvivesOrdinaryPublication(t *testing.T) {
 	}
 	require.NoError(t, h.db.Exec("DELETE FROM git_publish_results WHERE reason='approval_required'").Error)
 	s.dsRepo = repository.NewDataSourceRepository(h.db)
+	history, err := s.GitHistory(ctx, ds.ID, 1, 1)
+	require.NoError(t, err)
+	require.Equal(t, []string{"approval_required"}, history.Alerts)
+	require.Equal(t, ordinary.ID, history.Tasks[0].ID)
 	after := reconcile(0)
 	disabled := 0
 	for _, r := range after.Results {
@@ -516,9 +531,15 @@ func TestGitGuardSurvivesOrdinaryPublication(t *testing.T) {
 	for _, b := range bindings {
 		require.False(t, b.DisableApprovalPending, b.Path)
 	}
+	history, err = s.GitHistory(ctx, ds.ID, 1, 1)
+	require.NoError(t, err)
+	require.Empty(t, history.Alerts)
 	cache.head = strings.Repeat("4", 40)
 	cache.entries = entries[12:]
 	next := reconcile(0)
+	history, err = s.GitHistory(ctx, ds.ID, 1, 1)
+	require.NoError(t, err)
+	require.Equal(t, 2, history.Tasks[0].Results["disabled"])
 	require.Equal(t, "disabled", next.Results[0].Status, "returned document retained stale approval")
 	require.Equal(t, "disabled", next.Results[len(next.Results)-1].Status, "renamed document retained stale approval")
 }

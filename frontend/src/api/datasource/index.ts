@@ -15,6 +15,7 @@ export interface DataSource {
   conflict_strategy: 'overwrite' | 'skip'
   sync_deletions: boolean
   last_sync_at: string | null
+  git_alerts?: string[]
   last_sync_result: any
   error_message: string
   // Single-field "credentials" map from the main response — DataSource
@@ -203,6 +204,25 @@ export interface GitPreviewTask {
   status: 'pending' | 'queued' | 'running' | 'processing' | 'completed' | 'partial' | 'failed'
   confirm_removal: boolean
   created_at: string
+}
+
+export interface GitHistory {
+  tasks: Array<Pick<GitPreviewTask, 'id' | 'preview_id' | 'status' | 'created_at'> & {
+    trigger: string
+    authorized_by: string
+    from_sha: string
+    sha: string
+    finished_at: string | null
+    rewritten_from?: string
+    results: Record<string, number>
+    counts: Record<string, number>
+  }>
+  total: number
+  alerts: string[]
+}
+
+export function getGitHistory(id: string, page: number): Promise<GitHistory> {
+  return get<GitHistory>(`/api/v1/datasource/${encodeURIComponent(id)}/git/tasks?page=${page}&page_size=10`)
 }
 
 export interface GitTaskResult extends GitChange {

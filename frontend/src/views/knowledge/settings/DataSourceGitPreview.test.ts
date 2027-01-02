@@ -25,7 +25,7 @@ function preview(id: string) {
 }
 
 
-function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { admin: boolean; userId?: string; tenantId?: string }) {
+function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { admin: boolean; userId?: string; tenantId?: string }, previewProps: Record<string, unknown> = {}) {
   const exports: any = {}
   const storage = new Map([
     ['weknora_token', 'active'], ['weknora_user', JSON.stringify({ id: settings?.userId ?? 'u' })],
@@ -78,7 +78,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
     remove(el) { el.parent.children.splice(el.parent.children.indexOf(el), 1) },
   })
   const source = ref('s')
-  const app = renderer.createApp({ render: () => h(exports.default, settings ? { kbId: source.value } : { sourceId: source.value }) })
+  const app = renderer.createApp({ render: () => h(exports.default, settings ? { kbId: source.value } : { sourceId: source.value, ...previewProps }) })
   for (const tag of ['t-button', 't-textarea', 't-checkbox', 't-pagination', 't-tag', 't-alert', 't-loading', 't-icon',
     't-dropdown-menu', 't-dropdown-item', 't-popconfirm', 't-tooltip', 't-drawer', 't-empty']) {
     app.component(tag, (props, { slots }) => h(tag, props, slots.default?.()))
@@ -1189,4 +1189,60 @@ test('Git retry shows its due time and keeps the last successful sync visible', 
   assert.match(ui.text(), /gitRepo.nextRetry/)
   assert.ok(ui.text().includes(new Date('2027-01-02T01:00:00Z').toLocaleString()))
   assert.ok(ui.text().includes(new Date('2027-01-01T00:00:00Z').toLocaleString()))
+})
+
+test('Git history opens the selected publication and retries only its verified file generation', async t => {
+  const retry = t.mock.fn(() => taskPage('queued'))
+  const ui = mount(t, {
+    getGitHistory: () => ({ total: 1, alerts: [], tasks: [{ ...taskPage('partial'),
+      created_at: '2027-01-01T00:00:00Z', finished_at: '2027-01-01T00:00:04Z',
+      authorized_by: 'admin-u', trigger: 'system', from_sha: 'before-sha', counts: { updated: 2 }, results: { failed: 1, completed: 1 } }] }),
+    getGitTask: () => retryView(), retryGitTask: retry,
+  })
+  await flush()
+  await ui.button('history').onClick()
+  await flush()
+  assert.match(ui.text(), /admin-u/)
+  assert.match(ui.text(), /before-sha.*current-sha/)
+  assert.match(ui.text(), /updated 2/)
+  assert.match(ui.text(), /taskFailed 1/)
+  await ui.button('viewTask').onClick()
+  await flush()
+  assert.match(ui.text(), /failed.md/)
+  await ui.button('retryFile').onClick()
+  assert.deepEqual([...retry.mock.calls[0].arguments].slice(0, 4), ['s', 'p', 57, 8])
+})
+
+test('Git source merges duplicate warnings and opens a fresh guarded review', async t => {
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', type: 'git_repo', knowledge_base_id: 's', status: 'active',
+      git_alerts: ['approval_required', 'approval_required', 'conflict'], config: { git_sync: { mode: 'automatic', include: ['**'] } } }],
+  }, { admin: true })
+  await flush()
+  assert.equal(ui.text().match(/gitRepo.approval_required/g)?.length, 1)
+  assert.match(ui.text(), /gitRepo.conflict/)
+  await ui.control('button').onClick({ stopPropagation() {} })
+  await nextTick()
+  assert.equal(ui.control('./DataSourceGitPreview.vue')['initial-action'], 'approval_required')
+})
+
+test('approval action reloads the saved scope without consuming a historical preview', async t => {
+  const writes = t.mock.fn()
+  const read = t.mock.fn(() => ({ ...candidates(1), guarded: true }))
+  const ui = mount(t, { previewGit: read, disableGit: writes }, undefined, {
+    initialAction: 'approval_required', policy: { include: ['docs/**'], exclude: ['docs/tmp/**'] },
+  })
+  await flush()
+  assert.equal(JSON.stringify(read.mock.calls[0].arguments.slice(0, 3)), '["s",["docs/**"],["docs/tmp/**"]]')
+  assert.match(ui.text(), /approval_required/)
+  assert.equal(writes.mock.callCount(), 0)
+})
+
+test('a late history page cannot expose results after sign-out', async t => {
+  const pending = deferred<unknown>()
+  const ui = mount(t, { getGitHistory: () => pending.promise }, undefined, { initialAction: 'history' })
+  ui.changeStorage('weknora_token', null)
+  pending.resolve({ tasks: [{ ...taskPage('completed'), authorized_by: 'private-user' }], total: 1 })
+  await flush()
+  assert.doesNotMatch(ui.text(), /private-user|current-sha/)
 })

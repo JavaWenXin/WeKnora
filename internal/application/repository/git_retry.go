@@ -92,7 +92,7 @@ func queueGitFileRetry(tx *gorm.DB, ds *types.DataSource, a *gitAuthorization, o
 
 func queueGitRetry(tx *gorm.DB, t *types.GitPreviewTask) (*types.GitPreviewTask, error) {
 	generation := t.Generation
-	if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND generation=? AND status=?", t.ID, generation, t.Status).Updates(map[string]any{"generation": generation + 1, "status": "queued"})); err != nil {
+	if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND generation=? AND status=?", t.ID, generation, t.Status).Updates(map[string]any{"generation": generation + 1, "status": "queued", "finished_at": nil})); err != nil {
 		return nil, err
 	}
 	if err := acquireGitLease(tx, t.ID); err != nil {
@@ -100,6 +100,7 @@ func queueGitRetry(tx *gorm.DB, t *types.GitPreviewTask) (*types.GitPreviewTask,
 	}
 	t.Generation++
 	t.Status = "queued"
+	t.FinishedAt = nil
 	return t, nil
 }
 

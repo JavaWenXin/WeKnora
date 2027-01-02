@@ -391,7 +391,7 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			task.PublicationVersion = p.PublicationVersion
 			task.ScopeDigest = gitScopeDigest(p, task)
 		}
-		if err := tx.Create(task).Error; err != nil {
+		if err := createGitTask(tx, &ds, p, task); err != nil {
 			return err
 		}
 		if task.Status != "queued" {

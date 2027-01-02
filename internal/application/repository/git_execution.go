@@ -179,7 +179,7 @@ func (r *DataSourceRepository) FinishGitTask(ctx context.Context, id, from, stat
 				return err
 			}
 		}
-		if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status=? AND generation=?", id, from, generation).Update("status", status)); err != nil {
+		if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status=? AND generation=?", id, from, generation).Updates(gitTaskStatus(status))); err != nil {
 			return err
 		}
 		if from == "running" && reason == "" && (status == "partial" || status == "failed" || status == "completed") {

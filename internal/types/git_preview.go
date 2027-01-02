@@ -85,13 +85,39 @@ type GitTaskView struct {
 	Page     int                `json:"page"`
 	PageSize int                `json:"page_size"`
 }
+
+type GitHistory struct {
+	Tasks  []GitHistoryTask `json:"tasks"`
+	Total  int64            `json:"total"`
+	Alerts []string         `json:"alerts"`
+}
+
+type GitHistoryTask struct {
+	ID            string         `json:"id"`
+	PreviewID     string         `json:"preview_id"`
+	Status        string         `json:"status"`
+	CreatedAt     time.Time      `json:"created_at"`
+	Trigger       string         `json:"trigger"`
+	AuthorizedBy  string         `json:"authorized_by"`
+	SHA           string         `json:"sha"`
+	FromSHA       string         `json:"from_sha"`
+	FinishedAt    *time.Time     `json:"finished_at"`
+	Counts        map[string]int `json:"counts" gorm:"-"`
+	Results       map[string]int `json:"results" gorm:"-"`
+	RewrittenFrom string         `json:"rewritten_from,omitempty"`
+}
+
 type GitPreviewTask struct {
-	CommitSHA          string `json:"-" gorm:"<-:create"`
-	ChangeCount        int    `json:"-" gorm:"<-:create"`
-	PublicationVersion int    `json:"-" gorm:"<-:create"`
-	ScopeDigest        string `json:"-" gorm:"<-:create"`
-	Generation         int    `json:"generation"`
-	APIKeyID           uint64 `json:"-"`
+	TriggerType        string     `json:"-"`
+	AuthorizedBy       string     `json:"-" gorm:"column:authorized_by"`
+	FromSHA            string     `json:"-" gorm:"column:from_sha"`
+	FinishedAt         *time.Time `json:"-" gorm:"column:finished_at"`
+	CommitSHA          string     `json:"-" gorm:"<-:create"`
+	ChangeCount        int        `json:"-" gorm:"<-:create"`
+	PublicationVersion int        `json:"-" gorm:"<-:create"`
+	ScopeDigest        string     `json:"-" gorm:"<-:create"`
+	Generation         int        `json:"generation"`
+	APIKeyID           uint64     `json:"-"`
 
 	ID             string    `json:"id"`
 	PreviewID      string    `json:"preview_id"`
