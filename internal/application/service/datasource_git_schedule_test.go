@@ -560,3 +560,105 @@ func TestGitCrashRecoveryPrecedesNewManualTrigger(t *testing.T) {
 	require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now()))
 	require.EqualValues(t, 1, c.heads.Load())
 }
+
+func TestGitPinnedRecoveryBeforePublication(t *testing.T) {
+	for _, scenario := range []string{"waiting", "expired", "full", "backoff"} {
+		t.Run(scenario, func(t *testing.T) {
+			s, f, ctx, c, q := scheduleFixture(t)
+			store := s.dsRepo.(*repository.DataSourceRepository)
+			ds, err := s.GetDataSource(ctx, f.ds.ID)
+			require.NoError(t, err)
+
+			start := time.Now()
+			if scenario == "expired" || scenario == "backoff" {
+				start = start.Add(-repository.GitCheckTimeout - time.Second)
+			}
+			due := start.Add(repository.GitCheckTimeout + time.Second)
+			checks, err := store.ReserveGitChecks(ctx, start, ds.ID, true)
+			require.NoError(t, err)
+			require.Len(t, checks, 1)
+			checks[0].Target = previewBlob
+			require.NoError(t, store.PinGitTarget(ctx, &checks[0]))
+
+			const newer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			c.scan = func(*gitrepo.Rules) gitrepo.ManifestResult {
+				return gitrepo.ManifestResult{SHA: newer, Entries: []gitrepo.Entry{{Path: "a.md", BlobID: newer, FileHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}
+			}
+			publish := func(id string) *types.GitPreviewTask {
+				t.Helper()
+				p, err := s.PreviewGit(ctx, id, []string{"a.md"}, nil)
+				require.NoError(t, err)
+				require.True(t, p.Confirmable)
+				require.True(t, p.ExpiresAt.After(due))
+				require.Equal(t, newer, p.SHA)
+				task, err := s.PublishGit(ctx, id, p.ID, false)
+				require.NoError(t, err)
+				require.Equal(t, types.GitTaskQueued, task.Status)
+				require.NotEmpty(t, task.ID)
+				return task
+			}
+			reserve := func() []types.GitCheck {
+				t.Helper()
+				batch, err := store.ReserveGitChecks(t.Context(), due, "", false)
+				require.NoError(t, err)
+				return batch
+			}
+			finish := func(task *types.GitPreviewTask) {
+				t.Helper()
+				require.NoError(t, store.FinishGitTask(ctx, task.ID, "queued", "completed", "", task.Generation))
+			}
+
+			var b *types.GitPreviewTask
+			if scenario == "full" {
+				for _, id := range []string{"other1", "other2"} {
+					other := *f.ds
+					other.ID = id
+					require.NoError(t, store.Create(ctx, &other))
+				}
+				first, second := publish("other1"), publish("other2")
+				b = publish(ds.ID)
+				require.Len(t, q, 1)
+				<-q
+				batch := reserve()
+				require.Len(t, batch, 1)
+				require.NotNil(t, batch[0].Publication)
+				require.Equal(t, second.ID, batch[0].Publication.ID)
+				require.Empty(t, reserve())
+				finish(first)
+			} else {
+				b = publish(ds.ID)
+			}
+			require.Empty(t, q)
+			batch := reserve()
+			require.Len(t, batch, 1)
+			require.Equal(t, previewBlob, batch[0].Target)
+			require.Equal(t, ds.ID, batch[0].Source.ID)
+
+			if scenario == "backoff" {
+				require.NoError(t, store.FinishGitCheck(ctx, batch[0], types.GitRetryPending))
+				require.Empty(t, reserve())
+				due = due.Add(2 * time.Minute)
+				batch = reserve()
+				require.Len(t, batch, 1)
+				require.Equal(t, previewBlob, batch[0].Target)
+			}
+
+			c.scan = nil
+			a, err := s.runGitCheck(t.Context(), store, batch[0])
+			require.NoError(t, err)
+			require.Equal(t, previewBlob, a.CommitSHA)
+			require.Len(t, q, 1)
+			require.Empty(t, reserve())
+
+			finish(a)
+			batch = reserve()
+			require.Len(t, batch, 1)
+			require.NotNil(t, batch[0].Publication)
+			require.Equal(t, b.ID, batch[0].Publication.ID)
+			require.Equal(t, newer, batch[0].Publication.CommitSHA)
+			finish(b)
+			require.Empty(t, reserve())
+			require.Zero(t, c.heads.Load())
+		})
+	}
+}

@@ -314,6 +314,7 @@ type gitCapacity struct {
 	states   []types.GitCheckState
 	versions map[string]string
 	busy     map[string]bool
+	pinned   map[string]bool
 }
 
 func lockGitCapacity(tx *gorm.DB, now time.Time, sourceID, retryPreviewID string) (*gitCapacity, error) {
@@ -342,6 +343,7 @@ func lockGitCapacity(tx *gorm.DB, now time.Time, sourceID, retryPreviewID string
 		}
 		busy[task.DataSourceID] = true
 	}
+	pinned := map[string]bool{}
 	states := make([]types.GitCheckState, len(sources))
 	for i, ds := range sources {
 		st := &states[i]
@@ -350,10 +352,20 @@ func lockGitCapacity(tx *gorm.DB, now time.Time, sourceID, retryPreviewID string
 		}
 		if st.Lease != "" && now.Before(st.CheckedAt.Add(GitCheckTimeout)) {
 			busy[ds.ID] = true
+			continue
+		}
+		// 固定目标恢复前，同源发布必须等待。恢复本身仍需竞争全局名额。
+		request := st.Retry
+		if st.Lease != "" && st.Active != nil {
+			request = st.Active
+		}
+		if request != nil && request.TaskID == "" && request.Target != "" && request.Version == versions[ds.ID] &&
+			ds.ErrorMessage != GitAuthorizationFailed && (ds.Status == types.DataSourceStatusActive || request.User != "") {
+			pinned[ds.ID] = true
 		}
 	}
 
-	return &gitCapacity{sources, states, versions, busy}, nil
+	return &gitCapacity{sources: sources, states: states, versions: versions, busy: busy, pinned: pinned}, nil
 }
 
 func gitShouldWait(tx *gorm.DB, sourceID, retryPreviewID string) (bool, error) {
@@ -361,7 +373,7 @@ func gitShouldWait(tx *gorm.DB, sourceID, retryPreviewID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if slots.busy[sourceID] || len(slots.busy) >= gitSourceLimit {
+	if slots.busy[sourceID] || slots.pinned[sourceID] || len(slots.busy) >= gitSourceLimit {
 		return true, nil
 	}
 	var waiting int64
@@ -390,7 +402,7 @@ func (slots *gitCapacity) reserveWaiting(tx *gorm.DB) ([]types.GitCheck, error) 
 	}
 	var checks []types.GitCheck
 	for _, row := range rows {
-		if slots.busy[row.DataSourceID] {
+		if slots.busy[row.DataSourceID] || slots.pinned[row.DataSourceID] {
 			continue
 		}
 		task := row.GitPreviewTask
