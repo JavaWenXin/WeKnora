@@ -404,6 +404,11 @@ export default {
     isRequired: 'is required',
     credentialsLabel: 'credentials',
     gitRepo: {
+      bodyReadOnly: 'Git (read-only)',
+      reconcile: 'Reconcile',
+      reconcileAuto: 'Check the saved scope and publish changes.',
+      reconcileManual: 'Preview the entire branch before publishing.',
+      scopeHint: 'Preview additions. Saving immediately reconciles the new scope.',
       automatic: 'Automatic sync',
       saveRun: 'Save and sync now',
       started: 'Git publication submitted',

@@ -43,6 +43,7 @@ const canDeleteGeneratedQuestion = computed(() => {
   return authStore.hasRole('admin');
 });
 const canEditContent = canDeleteGeneratedQuestion;
+const canEditBody = computed(() => canEditContent.value && props.details?.channel !== 'git_repo');
 
 type MetadataValueType = 'text' | 'number' | 'boolean' | 'null';
 interface MetadataDraftRow {
@@ -940,6 +941,7 @@ const channelLabelMap: Record<string, string> = {
   wechat: 'knowledgeBase.channelWechat',
   wecom: 'knowledgeBase.channelWecom',
   feishu: 'knowledgeBase.channelFeishu',
+  git_repo: 'datasource.gitRepo.bodyReadOnly',
   gitlab: 'knowledgeBase.channelGitLab',
   seafile: 'knowledgeBase.channelSeafile',
   nextcloud: 'knowledgeBase.channelNextcloud',
@@ -1984,7 +1986,7 @@ const handleChunkPageChange = (pageInfo: { current: number }) => {
                         </div>
                       </template>
                     </t-popup>
-                    <template v-if="canEditContent">
+                    <template v-if="canEditBody">
                       <t-tooltip :content="$t('common.edit')" placement="top">
                         <t-button class="icon-action-btn" :class="{ 'is-active': editingChunkId === chunk.original.id }"
                           size="small" variant="text" shape="square" @click="startChunkEdit(chunk.original)">
@@ -2084,7 +2086,7 @@ const handleChunkPageChange = (pageInfo: { current: number }) => {
                     </template>
                   </div>
                 </div>
-                <div v-if="editingChunkId === chunk.original.id" class="chunk-editor">
+                <div v-if="canEditBody && editingChunkId === chunk.original.id" class="chunk-editor">
                   <div class="chunk-editor-label">
                     <t-icon name="edit" size="14px" />
                     <span>{{ $t('knowledgeBase.editChunkContent') }}</span>

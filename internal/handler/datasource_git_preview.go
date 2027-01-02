@@ -162,6 +162,27 @@ func (h *DataSourceHandler) ConfirmGit(c *gin.Context) {
 	c.JSON(http.StatusOK, task)
 }
 
+func (h *DataSourceHandler) ReconcileGit(c *gin.Context) {
+	var req *struct{}
+	if !gitBody(c, &req) {
+		return
+	}
+	if req == nil {
+		gitPreviewError(c, datasource.ErrInvalidConfig)
+		return
+	}
+	p, task, err := h.service.ReconcileGit(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		gitPreviewError(c, err)
+		return
+	}
+	if task != nil {
+		c.JSON(http.StatusAccepted, task)
+		return
+	}
+	writeGitPreview(c, p, nil, 1, 50)
+}
+
 func (h *DataSourceHandler) SyncGitNow(c *gin.Context) {
 	var req *struct{}
 	if !gitBody(c, &req) {
@@ -194,6 +215,10 @@ func (h *DataSourceHandler) ConfigureGitSync(c *gin.Context) {
 		return
 	}
 	policy, err := h.service.ConfigureGitSync(c.Request.Context(), c.Param("id"), req)
+	if errors.Is(err, types.ErrGitReconcileAfterSave) {
+		c.JSON(http.StatusOK, gin.H{"reconcile_failed": true, "policy": policy})
+		return
+	}
 	if err != nil {
 		gitPreviewError(c, err)
 		return

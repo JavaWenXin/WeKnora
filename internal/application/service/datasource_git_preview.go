@@ -261,6 +261,8 @@ func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string
 	if err != nil {
 		return nil, err
 	}
+	preview.BranchScope = gitDigest([]string{repo, branch})
+	preview.History = []types.GitCommit{{SHA: m.SHA, Parents: m.Parents, Root: m.RootCommit}}
 	disableReady := true
 	byPath := map[string]types.GitBinding{}
 	for _, b := range previous {
@@ -385,7 +387,7 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 	if !time.Now().Before(p.ExpiresAt) || !p.Confirmable || p.ZeroMatches {
 		return nil, types.ErrGitPreviewInvalid
 	}
-	if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval {
+	if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval && !p.Automatic {
 		return nil, types.ErrGitRemovalRequired
 	}
 	task, created, err := s.withGitConfirmation(ctx, id, p, func(validate gitPreviewValidator) (*types.GitPreviewTask, error) {
@@ -479,6 +481,15 @@ func (s *DataSourceService) verifyGitSnapshot(ctx context.Context, id string, p 
 			}
 			current.ID, current.ExpiresAt = p.ID, p.ExpiresAt
 			current.PublicationCount = p.PublicationCount
+			current.Automatic = p.Automatic
+			if len(p.History) > 0 && reflect.DeepEqual(current.History[0], p.History[0]) {
+				current.History = p.History
+				current.RewrittenFrom = p.RewrittenFrom
+			}
+			if p.BranchScope == "" && len(p.History) == 0 {
+				current.BranchScope = ""
+				current.History = nil
+			}
 			if !reflect.DeepEqual(current, p) {
 				return types.ErrGitPreviewInvalid
 			}

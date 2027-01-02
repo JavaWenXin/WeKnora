@@ -15,7 +15,7 @@ import (
 )
 
 type gitScheduleStore interface {
-	ReserveGitChecks(context.Context, time.Time, string) ([]types.GitCheck, error)
+	ReserveGitChecks(context.Context, time.Time, string, bool) ([]types.GitCheck, error)
 	FinishGitCheck(context.Context, types.GitCheck, string) error
 	CheckGitActor(context.Context, *types.DataSource, string, uint64) error
 	GitScheduleCaller(context.Context, *types.DataSource, string) (types.Caller, error)
@@ -26,7 +26,7 @@ func (s *DataSourceService) CheckGitSchedules(ctx context.Context, now time.Time
 	if !ok {
 		return errGitBindings
 	}
-	checks, err := store.ReserveGitChecks(ctx, now, "")
+	checks, err := store.ReserveGitChecks(ctx, now, "", false)
 	if err != nil {
 		return err
 	}
@@ -41,6 +41,10 @@ func (s *DataSourceService) CheckGitSchedules(ctx context.Context, now time.Time
 }
 
 func (s *DataSourceService) SyncGitNow(ctx context.Context, id string) (*types.GitPreviewTask, error) {
+	return s.requestGitCheck(ctx, id, false)
+}
+
+func (s *DataSourceService) requestGitCheck(ctx context.Context, id string, force bool) (*types.GitPreviewTask, error) {
 	ds, err := s.readGitSource(ctx, id)
 	if err != nil {
 		return nil, err
@@ -70,7 +74,7 @@ func (s *DataSourceService) SyncGitNow(ctx context.Context, id string) (*types.G
 		}
 		return &types.GitPreviewTask{PreviewID: p.ID, Status: "preview"}, nil
 	}
-	checks, err := store.ReserveGitChecks(ctx, time.Now(), id)
+	checks, err := store.ReserveGitChecks(ctx, time.Now(), id, force)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +162,7 @@ func (s *DataSourceService) checkGitHead(ctx context.Context, store gitScheduleS
 		return &types.GitPreviewTask{Status: "unchanged"}, nil
 	}
 	ctx = context.WithValue(ctx, gitCheckKey{}, *st)
-	task, err := s.publishGitNow(gitrepo.WithTargetCommit(ctx, sha), ds.ID, version, sha)
+	task, err := s.publishGitSnapshot(gitrepo.WithTargetCommit(ctx, sha), current, version, sha)
 	if err != nil {
 		return nil, err
 	}

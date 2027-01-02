@@ -282,3 +282,30 @@ func (m objectMap) readSelected(ctx context.Context, head plumbing.Hash, selecte
 	}
 	return files, nil
 }
+
+func commitParents(commit []byte) ([]string, bool) {
+	header, _, ok := bytes.Cut(commit, []byte("\n\n"))
+	if !ok {
+		return nil, false
+	}
+	var parents []string
+	var author, committer bool
+	for line := range bytes.SplitSeq(header, []byte("\n")) {
+		switch {
+		case bytes.HasPrefix(line, []byte("parent")):
+			id, ok := bytes.CutPrefix(line, []byte("parent "))
+			if !ok || !validObjectID(string(id)) || len(parents) >= 64 {
+				return nil, false
+			}
+			parents = append(parents, string(id))
+		case bytes.HasPrefix(line, []byte("author ")):
+			author = true
+		case bytes.HasPrefix(line, []byte("committer ")):
+			committer = true
+		}
+	}
+	if !author || !committer {
+		return nil, false
+	}
+	return parents, len(parents) == 0
+}

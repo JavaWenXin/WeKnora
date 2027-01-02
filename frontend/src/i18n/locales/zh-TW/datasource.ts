@@ -659,6 +659,11 @@ export default {
     isRequired: '為必填項',
     credentialsLabel: '憑證',
     gitRepo: {
+      bodyReadOnly: 'Git 內文唯讀',
+      reconcile: '重新核對',
+      reconcileAuto: '依已儲存的範圍完整檢查並發佈變更。',
+      reconcileManual: '預覽整個分支，確認後發佈。',
+      scopeHint: '預覽新增數量，儲存後立即核對新範圍。',
       automatic: '全自動同步',
       saveRun: '儲存並立即同步',
       started: '已提交 Git 發佈工作',

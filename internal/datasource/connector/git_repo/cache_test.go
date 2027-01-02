@@ -648,6 +648,7 @@ func TestCacheManifest(t *testing.T) {
 	m, err := read()
 	require.NoError(t, err)
 	require.Equal(t, r.head, m.SHA)
+	require.True(t, m.RootCommit)
 	require.Equal(t, "symlink", m.Entries[0].Reason)
 	require.Equal(t, []string{"absent.md"}, m.Unmatched.Include)
 	require.Equal(t, []string{"missing/"}, m.Unmatched.Exclude)

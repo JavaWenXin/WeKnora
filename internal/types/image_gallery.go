@@ -24,7 +24,8 @@ type ImageAsset struct {
 	// SourceName is the human-readable name of the source knowledge item
 	// (document), resolved from KnowledgeID. Empty when the item no longer
 	// exists (e.g. deleted), in which case KnowledgeID is still shown.
-	SourceName string `json:"source_name"`
+	SourceName   string `json:"source_name"`
+	BodyReadOnly bool   `json:"body_read_only,omitempty"`
 	// ChunkType is the owning chunk's type; empty for images discovered on a
 	// text (document) chunk. Helps the UI label the source.
 	ChunkType string `json:"chunk_type"`

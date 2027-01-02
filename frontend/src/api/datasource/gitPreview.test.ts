@@ -38,7 +38,7 @@ test('Git preview keeps separate creation, publication consent and task pages sc
 })
 
 
-for (const action of ['retry', 'disable', 'confirm', 'preview', 'sync', 'branch', 'configure']) {
+for (const action of ['retry', 'disable', 'confirm', 'preview', 'sync', 'reconcile', 'branch', 'configure']) {
   test(`Git ${action} rejects stale requests before token refresh and before replay`, async () => {
     const compile = (file: string) => ts.transpileModule(readFileSync(new URL(file, import.meta.url), 'utf8'), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -60,6 +60,7 @@ for (const action of ['retry', 'disable', 'confirm', 'preview', 'sync', 'branch'
       localStorage: { getItem: () => null } })
     runInNewContext(compile('./index.ts'), { exports: api, require: () => requests })
     const current = () => active
+    if (action === 'reconcile') api.reconcileGit('s', current)
     if (action === 'sync') api.syncGitNow('s', current)
     if (action === 'branch') api.previewGitSettings('s', {}, current)
     if (action === 'configure') api.configureGitSync('s', {}, current)

@@ -659,6 +659,11 @@ export default {
     isRequired: '为必填项',
     credentialsLabel: '凭证',
     gitRepo: {
+      bodyReadOnly: 'Git 正文只读',
+      reconcile: '重新对账',
+      reconcileAuto: '按已保存的范围完整检查并发布变化。',
+      reconcileManual: '预览整个分支，确认后发布。',
+      scopeHint: '预览新增数量，保存后立即按新范围对账。',
       automatic: '全自动同步',
       saveRun: '保存并立即同步',
       started: '已提交 Git 发布任务',

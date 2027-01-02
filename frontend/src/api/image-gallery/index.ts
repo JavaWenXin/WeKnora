@@ -26,6 +26,7 @@ export interface ImageAsset {
   knowledge_id: string;
   /** Human-readable name of the source knowledge item (document title). */
   source_name: string;
+  body_read_only?: boolean;
   /** Owning chunk type; empty for images discovered on a text (document) chunk. */
   chunk_type: string;
   /** Rendered image URL. */

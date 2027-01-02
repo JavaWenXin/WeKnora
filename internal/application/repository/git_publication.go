@@ -39,7 +39,12 @@ func (r *DataSourceRepository) ReadGitDocuments(ctx context.Context, ds *types.D
 	return gitPreviewDocuments(ctx, r.db.WithContext(ctx), ds, bindings)
 }
 
-func gitDocuments(db *gorm.DB, tenant uint64, kb string) (types.GitDocuments, error) {
+func preserveGitTags(ds *types.DataSource) bool {
+	var cfg types.DataSourceConfig
+	return json.Unmarshal(ds.Config, &cfg) == nil && cfg.GitSync != nil && cfg.GitSync.Mode == "automatic"
+}
+
+func gitDocuments(db *gorm.DB, tenant uint64, kb string, preserveTags bool) (types.GitDocuments, error) {
 	docs := types.GitDocuments{Names: map[string]bool{}, Hashes: map[string]bool{}, External: map[string][]string{}, ByID: map[string]types.GitDocument{}}
 	const chunks = `SELECT 1 FROM chunks c WHERE c.tenant_id=knowledges.tenant_id
  AND c.knowledge_base_id=knowledges.knowledge_base_id AND c.knowledge_id=knowledges.id
@@ -52,7 +57,7 @@ func gitDocuments(db *gorm.DB, tenant uint64, kb string) (types.GitDocuments, er
  THEN NOT EXISTS (`+chunks+` AND (c.is_enabled IS NOT TRUE OR c.index_status='processing')) ELSE false END AS rebuildable,
  EXISTS (`+chunks+` AND c.content_revision>0) AS edited_chunks,
  EXISTS (SELECT 1 FROM git_publish_results r WHERE r.knowledge_id=knowledges.id
- AND r.knowledge_id<>'' AND r.intent_id<>'' AND (r.tags_manually_edited OR r.chunks_manually_edited)) AS manually_edited`, types.ConnectorTypeGitRepo, types.ParseStatusCompleted).Where("tenant_id=? AND knowledge_base_id=? AND deleted_at IS NULL", tenant, kb).Rows()
+ AND r.knowledge_id<>'' AND r.intent_id<>'' AND ((r.tags_manually_edited AND NOT ?) OR r.chunks_manually_edited)) AS manually_edited`, types.ConnectorTypeGitRepo, types.ParseStatusCompleted, preserveTags).Where("tenant_id=? AND knowledge_base_id=? AND deleted_at IS NULL", tenant, kb).Rows()
 	if err != nil {
 		return docs, err
 	}
@@ -194,7 +199,7 @@ func (r *DataSourceRepository) ClaimGitPath(ctx context.Context, scope *types.Gi
 			}
 		}
 		candidates := tx.Where("file_name=? OR file_hash=? OR id=? OR CAST(metadata AS TEXT) LIKE ?", path.Base(c.Path), c.FileHash, b.KnowledgeID, "%"+external+"%")
-		docs, err := gitDocuments(candidates, ds.TenantID, ds.KnowledgeBaseID)
+		docs, err := gitDocuments(candidates, ds.TenantID, ds.KnowledgeBaseID, preserveGitTags(ds))
 		if err != nil {
 			return err
 		}
@@ -220,7 +225,7 @@ func (r *DataSourceRepository) ClaimGitPath(ctx context.Context, scope *types.Gi
 			if reason != "target_missing" && docs.ByID[target].FileHash == "" {
 				return &types.GitConflictError{Reason: "manually_modified"}
 			}
-			if err := checkGitManualEdits(tx, b.KnowledgeID); err != nil {
+			if err := checkGitManualEdits(tx, b.KnowledgeID, preserveGitTags(ds)); err != nil {
 				return err
 			}
 		}
@@ -315,7 +320,7 @@ func (r *DataSourceRepository) finishGitPath(ctx context.Context, c types.GitCla
 					return err
 				}
 			}
-			if err := verifyGitProcessing(tx, pub, knowledgeID); err != nil {
+			if err := verifyGitProcessing(tx, pub, knowledgeID, preserveGitTags(ds)); err != nil {
 				if !errors.Is(err, types.ErrGitNativeFailed) {
 					return err
 				}

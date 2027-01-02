@@ -41,7 +41,7 @@ func saveGitCheck(tx *gorm.DB, ds *types.DataSource, state types.GitCheckState) 
 }
 
 // Reserve across replicas, including the asynchronous publication phase. Never hold row locks during Git I/O.
-func (r *DataSourceRepository) ReserveGitChecks(ctx context.Context, now time.Time, manual string) ([]types.GitCheck, error) {
+func (r *DataSourceRepository) ReserveGitChecks(ctx context.Context, now time.Time, manual string, force bool) ([]types.GitCheck, error) {
 	var checks []types.GitCheck
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := gitWriteLock(tx, manual); err != nil {
@@ -101,6 +101,7 @@ func (r *DataSourceRepository) ReserveGitChecks(ctx context.Context, now time.Ti
 			}
 			if manual == ds.ID {
 				st.Pending = true
+				st.Reconcile = st.Reconcile || force
 				st.PendingUser = types.CallerFromContext(ctx).UserID
 				key, _ := types.TenantAPIKeyScopeFromContext(ctx)
 				st.PendingKey = key.KeyID
@@ -121,9 +122,10 @@ func (r *DataSourceRepository) ReserveGitChecks(ctx context.Context, now time.Ti
 				st.AuthorizedBy = policy.AuthorizedBy
 				st.CheckedAt = now.UTC()
 				st.Lease = uuid.NewString()
-				if st.Status != "completed" {
+				if st.Status != "completed" || st.Reconcile {
 					st.Version = ""
 				}
+				st.Reconcile = false
 				st.Status = "checking"
 				busy[ds.ID] = true
 				checks = append(checks, types.GitCheck{Source: ds, State: st, User: user, Key: key})
@@ -154,6 +156,7 @@ func (r *DataSourceRepository) FinishGitCheck(ctx context.Context, check types.G
 		}
 		st := check.State
 		st.Lease = ""
+		st.Reconcile = current.Reconcile
 		st.Pending, st.PendingUser, st.PendingKey = current.Pending, current.PendingUser, current.PendingKey
 		if reason != "" {
 			st.Status = "failed"

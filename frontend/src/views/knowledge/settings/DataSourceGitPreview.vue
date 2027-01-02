@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useGitSession } from './useGitSession'
 import {
-  confirmGit, disableGit, getGitPreview, getGitTask, getLatestGitTask, previewGit, retryGitTask,
+  confirmGit, reconcileGit, disableGit, getGitPreview, getGitTask, getLatestGitTask, previewGit, retryGitTask,
   type GitSyncPolicy, type GitChange, type GitPreview, type GitPreviewTask, type GitTaskResult, type GitTaskView,
 } from '@/api/datasource'
 
@@ -268,6 +268,22 @@ function createPreview(paths: string[]) {
   })
 }
 
+function reconcile() {
+  if (busy.value || pendingConfirmation.value || !checkSession()) return
+  resetPreview()
+  return run('preview', current => reconcileGit(props.sourceId, current), result => {
+    if ('preview_id' in result) {
+      resetTask()
+      task.value = result
+      loadTask(1)
+      return
+    }
+    include.value = result.include.join('\n')
+    exclude.value = (result.exclude || []).join('\n')
+    showPreview(result)
+  })
+}
+
 function selectPath(path: string, checked: boolean) {
   if (!disableMode.value || expired.value || busy.value || reviewing.value || !checkSession()) return
   if (checked) selected.value.add(path)
@@ -481,6 +497,10 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: (curre
       @click="switchTask()">{{ t('datasource.gitRepo.latestTask') }}</t-button>
     <div v-if="taskError" role="alert">{{ t(`datasource.gitRepo.${taskError}`) }}</div>
     <t-button v-if="retryPage" variant="outline" @click="loadTask(retryPage)">{{ t('datasource.gitRepo.reloadTask') }}</t-button>
+    <t-button variant="outline" :disabled="!!busy || !!pendingConfirmation || loadingTask" @click="reconcile">
+      {{ t('datasource.gitRepo.reconcile') }}
+    </t-button>
+    <div class="hint">{{ t(policy?.mode === 'automatic' ? 'datasource.gitRepo.reconcileAuto' : 'datasource.gitRepo.reconcileManual') }}</div>
   </section>
 </template>
 

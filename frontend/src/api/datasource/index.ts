@@ -254,6 +254,7 @@ export interface GitSyncPolicy {
 }
 
 interface GitSyncSettings {
+  name?: string
   branch: string
   snapshot_authorized: boolean
   policy: GitSyncPolicy
@@ -261,11 +262,15 @@ interface GitSyncSettings {
 }
 
 export function configureGitSync(id: string, settings: GitSyncSettings, isSessionCurrent: () => boolean) {
-  return put(`/api/v1/datasource/${encodeURIComponent(id)}/git/sync-settings`, settings, { timeout: 120000, isSessionCurrent })
+  return put(`/api/v1/datasource/${encodeURIComponent(id)}/git/sync-settings`, settings, { timeout: 360000, isSessionCurrent })
 }
 
 export function previewGitSettings(id: string, settings: GitSyncSettings, isSessionCurrent: () => boolean) {
   return post<GitPreview>(`/api/v1/datasource/${encodeURIComponent(id)}/git/sync-settings/preview`, settings, { timeout: 120000, isSessionCurrent })
+}
+
+export function reconcileGit(id: string, isSessionCurrent: () => boolean) {
+  return post<GitPreviewTask | GitPreview>(`/api/v1/datasource/${encodeURIComponent(id)}/git/reconcile`, {}, { timeout: 240000, isSessionCurrent })
 }
 
 export function syncGitNow(id: string, isSessionCurrent: () => boolean) {

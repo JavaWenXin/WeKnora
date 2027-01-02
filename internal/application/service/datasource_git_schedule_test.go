@@ -122,7 +122,7 @@ func TestGitChecksQueueAcrossSchedulers(t *testing.T) {
 		copy.ID = id
 		require.NoError(t, s.dsRepo.Create(ctx, &copy))
 	}
-	now := time.Now().Add(time.Hour)
+	now := time.Now().Add(2 * time.Hour).Truncate(time.Hour)
 	entered := make(chan bool, 3)
 	release := make(chan bool)
 	c.resolve = func() (string, error) { entered <- true; <-release; return previewBlob, nil }
@@ -170,10 +170,14 @@ func TestGitSchedulePublicationCompletionAndRetry(t *testing.T) {
 	require.NotNil(t, ds.LastSyncAt)
 	_, err = s.ConfigureGitSync(ctx, f.ds.ID, types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"a.md"}}})
 	require.NoError(t, err)
+	require.Len(t, q, 3)
+	taskView, err := s.GetGitTask(ctx, f.ds.ID, "", 1, 10)
+	require.NoError(t, err)
+	require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, taskView.ID, "queued", "completed", "", taskView.Generation))
 	c.entries = []gitrepo.Entry{}
-	_, err = s.SyncGitNow(ctx, f.ds.ID)
+	_, _, err = s.ReconcileGit(ctx, f.ds.ID)
 	require.Error(t, err)
-	require.Len(t, q, 2)
+	require.Len(t, q, 3)
 }
 
 func TestGitScheduleRestartWaitsForOriginalPublication(t *testing.T) {
@@ -211,4 +215,21 @@ func TestGitSchedulePauseBeforePublication(t *testing.T) {
 	c.after = func() { require.NoError(t, s.PauseDataSource(ctx, f.ds.ID)) }
 	require.Error(t, s.CheckGitSchedules(t.Context(), time.Now().Add(time.Hour)))
 	require.Empty(t, q)
+}
+
+func TestGitQueuedReconciliationSurvivesOrdinaryTriggers(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	task, err := s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	_, queued, err := s.ReconcileGit(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Empty(t, queued.ID)
+	require.Equal(t, "queued", queued.Status)
+	_, err = s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Len(t, q, 1)
+	require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, task.ID, "queued", "completed", "", task.Generation))
+	require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now()))
+	require.Len(t, q, 2)
+	require.EqualValues(t, 2, c.heads.Load())
 }

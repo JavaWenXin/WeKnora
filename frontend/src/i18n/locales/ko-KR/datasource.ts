@@ -659,6 +659,11 @@ export default {
     isRequired: '은(는) 필수입니다',
     credentialsLabel: '자격 증명',
     gitRepo: {
+      bodyReadOnly: 'Git (읽기 전용)',
+      reconcile: '다시 비교',
+      reconcileAuto: '저장한 범위를 확인하고 변경 사항을 게시합니다.',
+      reconcileManual: '게시 전에 전체 브랜치를 미리 봅니다.',
+      scopeHint: '추가 수를 확인하세요. 저장 후 즉시 다시 비교합니다.',
       automatic: '자동 동기화',
       saveRun: '저장 후 즉시 동기화',
       started: 'Git 게시 작업을 제출했습니다',

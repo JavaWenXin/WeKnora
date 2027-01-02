@@ -73,6 +73,13 @@ type previewCache struct {
 	err         error
 }
 
+func (c *previewCache) ResolveHead(context.Context, *types.DataSourceConfig) (string, error) {
+	if c.head != "" {
+		return c.head, nil
+	}
+	return previewBlob, nil
+}
+
 func (c *previewCache) ReadManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64) (gitrepo.ManifestResult, error) {
 	if c.wait != nil {
 		c.wait()
@@ -691,6 +698,16 @@ func TestGitPreviewReconcile(t *testing.T) {
 	require.Equal(t, 1, renamed.Counts[types.GitPendingDisable])
 	require.False(t, renamed.CanDisable())
 	require.True(t, renamed.Confirmable)
+	_, err = s.ConfigureGitSync(ctx, f.ds.ID, types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"**"}}})
+	require.NoError(t, err)
+	auto, err := s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.False(t, auto.ConfirmRemoval)
+	view, err := s.GetGitTask(ctx, f.ds.ID, auto.PreviewID, 1, 20)
+	require.NoError(t, err)
+	require.Equal(t, "skipped", view.Results[0].Status)
+	require.Equal(t, "queued", view.Results[1].Status)
+	renamed = preview("**")
 	_, err = s.ConfirmGit(ctx, f.ds.ID, renamed.ID, true)
 	require.NoError(t, err)
 	consumed, err := s.GetGitPreview(ctx, f.ds.ID, renamed.ID)
@@ -749,4 +766,74 @@ func TestGitPreviewReconcile(t *testing.T) {
 	p, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
 	require.ErrorIs(t, err, cache.err)
 	require.Nil(t, p)
+}
+
+func TestGitScopeExpansionAtSameCommit(t *testing.T) {
+	s, f, ctx := memberPreviewFixture(t)
+	installGitPreviewTables(t, f)
+	s.gitCache = &previewCache{}
+	q := make(chan *asynq.Task, 2)
+	s.taskEnqueuer = syncScheduleRecorder{q}
+	settings := types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"a.md"}}}
+	_, err := s.ConfigureGitSync(ctx, f.ds.ID, settings)
+	require.NoError(t, err)
+	prior, err := s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	stale := <-q
+	settings.Policy.Include = []string{"**"}
+	settings.Policy.Exclude = []string{"a.md"}
+	settings.Name = "updated source"
+	p, err := s.PreviewGitSettings(ctx, f.ds.ID, settings)
+	require.NoError(t, err)
+	require.Equal(t, 1, p.Counts[types.GitAdded])
+	require.Equal(t, "c.md", p.Changes[0].Path)
+	settings.PreviewID = p.ID
+	_, err = s.ConfigureGitSync(ctx, f.ds.ID, settings)
+	require.NoError(t, err)
+	require.Empty(t, q)
+	require.NoError(t, s.ProcessGitPublication(t.Context(), stale))
+	s.tenantRepo = &processSyncTenantRepo{tenant: &types.Tenant{ID: 1}}
+	require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now()))
+	require.Len(t, q, 1)
+	task, err := s.GetGitTask(ctx, f.ds.ID, "", 1, 10)
+	require.NoError(t, err)
+	require.Equal(t, previewBlob, task.SHA)
+	require.Len(t, task.Results, 1)
+	require.Equal(t, "c.md", task.Results[0].Path)
+	saved, err := s.GetDataSource(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Equal(t, settings.Name, saved.Name)
+	stopped, err := s.GetGitTask(ctx, f.ds.ID, prior.PreviewID, 1, 10)
+	require.NoError(t, err)
+	require.Equal(t, "failed", stopped.Status)
+	require.Empty(t, stopped.Results[0].KnowledgeID)
+}
+
+func TestGitReconcileHistory(t *testing.T) {
+	s, f, ctx := memberPreviewFixture(t)
+	installGitPreviewTables(t, f)
+	_, err := s.ConfigureGitSync(ctx, f.ds.ID, types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"**"}}})
+	require.NoError(t, err)
+	a, b, c, d := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
+	for _, step := range []struct {
+		head, parent, rewritten string
+		root                    bool
+	}{
+		{a, "", "", true}, {b, a, "", false}, {c, b, "", false}, {a, "", c, true}, {b, a, "", false}, {d, a, b, false}, {a, "", d, false}, {c, "", "", false},
+		{strings.Repeat("1", 40), strings.Repeat("f", 40), "", false}, {strings.Repeat("2", 40), strings.Repeat("f", 40), strings.Repeat("1", 40), false},
+	} {
+		s.gitCache = &previewCache{head: step.head, scan: func(*gitrepo.Rules) gitrepo.ManifestResult {
+			m := gitrepo.ManifestResult{SHA: step.head, RootCommit: step.root, Entries: []gitrepo.Entry{{Path: "a.md", BlobID: previewBlob, FileHash: strings.Repeat("a", 32)}}}
+			if step.parent != "" {
+				m.Parents = []string{step.parent}
+			}
+			return m
+		}}
+		task, err := s.SyncGitNow(ctx, f.ds.ID)
+		require.NoError(t, err)
+		p, err := s.GetGitPreview(ctx, f.ds.ID, task.PreviewID)
+		require.NoError(t, err)
+		require.Equal(t, step.rewritten, p.RewrittenFrom, step.head)
+		require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, task.ID, "queued", "completed", "", task.Generation))
+	}
 }

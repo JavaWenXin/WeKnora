@@ -11,6 +11,7 @@ type GitCheckState struct {
 	Version      string    `json:"version,omitempty"`
 	TaskID       string    `json:"task_id,omitempty"`
 	Lease        string    `json:"lease,omitempty"`
+	Reconcile    bool      `json:"reconcile,omitempty"`
 	PendingUser  string    `json:"pending_user,omitempty"`
 	PendingKey   uint64    `json:"pending_key,omitempty"`
 	Pending      bool      `json:"pending,omitempty"`
