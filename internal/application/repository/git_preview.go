@@ -60,7 +60,7 @@ func lockGitPreviewMember(ctx context.Context, tx *gorm.DB, p *types.GitPreview)
 }
 
 func (r *DataSourceRepository) SaveGitPreview(ctx context.Context, p *types.GitPreview) error {
-	if p.CanDisable() {
+	if len(p.ScopeRemoved) > 0 || p.CanDisable() || p.Automatic && p.Counts[types.GitPendingDisable] > 0 {
 		count, err := gitPublicationCount(r.db.WithContext(ctx), p)
 		if err != nil {
 			return err
@@ -268,6 +268,20 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 	if len(pubs) > types.GitPreviewEntryLimit {
 		return nil, types.ErrGitPreviewInvalid
 	}
+	autoDisabled := map[string]bool{}
+	for _, pub := range pubs {
+		if pub.DisabledTaskID == "" {
+			continue
+		}
+		var ids []string
+		if err := db.Table("git_disable_items d").Joins("JOIN git_publications g ON g.disabled_task_id=d.task_id AND g.knowledge_id=d.knowledge_id AND g.external_id=d.external_id").Where("g.tenant_id=? AND g.knowledge_base_id=? AND g.data_source_id=? AND d.status='disabled' AND d.reason IN ('source_deleted','scope_removed')", ds.TenantID, ds.KnowledgeBaseID, ds.ID).Pluck("d.knowledge_id", &ids).Error; err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			autoDisabled[id] = true
+		}
+		break
+	}
 	for _, pub := range pubs {
 		if pub.RepoURL != repo || pub.Branch != branch || pub.ExternalID != gitrepo.ExternalID(repo, branch, pub.Path) {
 			return nil, types.ErrGitPreviewInvalid
@@ -285,6 +299,7 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 			return nil, types.ErrGitPreviewInvalid
 		}
 		b.DisabledTaskID = pub.DisabledTaskID
+		b.AutoDisabled = autoDisabled[b.KnowledgeID]
 		b.SourceURL = pub.SourceURL
 		b.TargetVersion = pub.TargetVersion
 		b.IntentID, b.FileHash, b.PublishedSHA = pub.IntentID, pub.FileHash, pub.PublishedSHA
@@ -333,7 +348,7 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			task = existing
 			return nil
 		}
-		if !reflect.DeepEqual(current, p) || !p.Confirmable || p.ZeroMatches || len(p.Changes) == 0 || validate == nil {
+		if !reflect.DeepEqual(current, p) || !p.Confirmable || p.ZeroMatches && !p.Automatic || len(p.Changes) == 0 || validate == nil {
 			return types.ErrGitPreviewInvalid
 		}
 		if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval && !p.Automatic {
@@ -428,7 +443,7 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			if c.Kind == types.GitUpdated {
 				results[i].PublishedSHA = previous[c.Path].PublishedSHA
 			}
-			if c.Kind == types.GitUnchanged || c.Kind == types.GitRestore || repair {
+			if c.Kind == types.GitUnchanged || c.Kind == types.GitRestore || repair || p.Automatic && c.Kind == types.GitPendingDisable {
 				b := previous[c.Path]
 				results[i].KnowledgeID = b.KnowledgeID
 				results[i].PublishedSHA = b.PublishedSHA

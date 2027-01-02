@@ -1,0 +1,177 @@
+package repository
+
+import (
+	"context"
+	"github.com/Tencent/WeKnora/internal/utils"
+	"github.com/google/uuid"
+	"reflect"
+	"slices"
+	"time"
+
+	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
+	"github.com/Tencent/WeKnora/internal/types"
+	"gorm.io/gorm"
+)
+
+func finishGitDisables(ctx context.Context, tx *gorm.DB, id string) error {
+	var count int64
+	if err := tx.Model(&types.GitPublishResult{}).Where("task_id=? AND status='skipped' AND reason='disable_after_index'", id).Count(&count).Error; err != nil || count == 0 {
+		return err
+	}
+	header, _, err := gitTaskHeader(tx.Where("t.id=?", id))
+	if err != nil {
+		return err
+	}
+	ds, err := lockGitPublication(tx, header.TenantID, header.KnowledgeBaseID, header.DataSourceID)
+	if err != nil {
+		return err
+	}
+	p, t, err := loadGitPreview(tx, header)
+	if err != nil {
+		return err
+	}
+	if t == nil || t.ID != id || !t.ConfirmRemoval || !p.Automatic || p.Guarded || t.CommitSHA != p.SHA {
+		return types.ErrGitPreviewInvalid
+	}
+	if _, err := authorizeGitPublication(ctx, tx, ds, id); err != nil {
+		return err
+	}
+	p.PublicationCount++
+	current, err := gitPublicationCount(tx, p)
+	if err != nil {
+		return err
+	}
+	pending := tx.Model(&types.GitPublishResult{}).Where("task_id=? AND status='skipped' AND reason='disable_after_index'", id)
+	if current != p.PublicationCount {
+		return pending.Update("reason", "preview_required").Error
+	}
+	rows, err := gitBindings(tx, ds)
+	if err != nil {
+		return err
+	}
+	selected := []types.GitChange{}
+	for _, c := range p.Changes {
+		if c.Kind == types.GitPendingDisable && c.Reason == "disable_after_index" {
+			selected = append(selected, c)
+		}
+	}
+	if int64(len(selected)) != count {
+		return types.ErrGitPreviewInvalid
+	}
+	if err := disableGitBatch(tx, ds, p, id, rows, selected, "source_deleted"); err != nil {
+		return err
+	}
+	return pending.Updates(map[string]any{"status": "disabled", "reason": "source_deleted"}).Error
+}
+
+func disableGitBatch(tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, taskID string, rows []types.GitBinding, selected []types.GitChange, reason string) error {
+	items, err := prepareGitDisable(tx, p, rows, selected)
+	if err != nil {
+		return err
+	}
+	docs, err := gitDocuments(tx, p.TenantID, p.KnowledgeBaseID, true)
+	if err != nil {
+		return err
+	}
+	byPath := map[string]types.GitBinding{}
+	for _, b := range rows {
+		if b.Owned {
+			byPath[b.Path] = b
+		}
+	}
+	for _, c := range p.Changes {
+		if reason == "scope_removed" || c.Kind != types.GitAdded {
+			continue
+		}
+		b := byPath[c.Path]
+		doc := docs.ByID[b.KnowledgeID]
+		if b.PublishedSHA != p.SHA || b.BlobID != c.BlobID || !doc.Healthy || doc.SourceID != ds.ID || doc.ExternalID != b.ExternalID {
+			return types.ErrGitPreviewInvalid
+		}
+	}
+	for i := range items {
+		item := &items[i]
+		b := byPath[item.Path]
+		if gitrepo.Conflict(docs, ds.ID, b.ExternalID, b, selected[i]) != "" {
+			return types.ErrGitPreviewInvalid
+		}
+		item.TaskID = taskID
+		item.Status = "disabled"
+		item.Reason = reason
+	}
+	if err := tx.CreateInBatches(items, 80).Error; err != nil {
+		return err
+	}
+	if err := tx.Table("git_disable_items").Where("task_id=?", taskID).Update("disabled_at", time.Now().UTC()).Error; err != nil {
+		return err
+	}
+	for batch := range slices.Chunk(items, 400) {
+		if err := switchGitVisibility(tx, p, batch, "enabled", "disabled", taskID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *DataSourceRepository) ApplyGitScope(ctx context.Context, original, updated *types.DataSource, fields []string, p *types.GitPreview, digest func([]types.GitBinding) string) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		ds, err := lockGitPublication(tx, p.TenantID, p.KnowledgeBaseID, p.DataSourceID)
+		if err != nil {
+			return err
+		}
+		saved, task, err := loadGitPreview(tx, p)
+		if err != nil {
+			return err
+		}
+		if task != nil || !reflect.DeepEqual(saved, p) || !ds.UpdatedAt.Equal(original.UpdatedAt) || gitrepo.ConfigVersion(updated, utils.GetMaxFileSize()) != p.ConfigVersion || p.UserID != types.CallerFromContext(ctx).UserID || types.AuthorizeTenantAPIKeyKnowledgeBases(ctx, p.KnowledgeBaseID) != nil {
+			return types.ErrGitPreviewInvalid
+		}
+		key, _ := types.TenantAPIKeyScopeFromContext(ctx)
+		if err := authorizeGitActor(ctx, tx, updated, p, key.KeyID); err != nil {
+			return err
+		}
+		rows, err := gitBindings(tx, ds)
+		if err != nil {
+			return err
+		}
+		if digest(rows) != p.BindingVersion {
+			return types.ErrGitPreviewInvalid
+		}
+		rules, err := gitrepo.CompileRules(p.Include, p.Exclude)
+		if err != nil {
+			return err
+		}
+		selected := []types.GitChange{}
+		for _, c := range p.Changes {
+			if c.Kind == types.GitPendingDisable && !rules.Match(c.Path) {
+				if len(selected) >= len(p.ScopeRemoved) || p.ScopeRemoved[len(selected)] != c.Path {
+					return types.ErrGitPreviewInvalid
+				}
+				selected = append(selected, c)
+			}
+		}
+		if len(selected) == 0 || len(selected) != len(p.ScopeRemoved) {
+			return types.ErrGitPreviewInvalid
+		}
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		if err := gitCAS(tx.Table("git_previews").Where("id=? AND consumed_at IS NULL AND expires_at>?", p.ID, now).Update("consumed_at", now)); err != nil {
+			return err
+		}
+		task = &types.GitPreviewTask{ID: uuid.NewString(), PreviewID: p.ID, PublicationVersion: types.GitDisableTaskVersion, Generation: 1, CommitSHA: p.SHA, ChangeCount: len(selected), APIKeyID: key.KeyID, ConfirmRemoval: true, Status: "completed", CreatedAt: now}
+		items, err := prepareGitDisable(tx, p, rows, selected)
+		if err != nil {
+			return err
+		}
+		for i := range items {
+			items[i].TaskID = task.ID
+		}
+		task.ScopeDigest = disableDigest(p, task, items)
+		if err := tx.Create(task).Error; err != nil {
+			return err
+		}
+		if err := disableGitBatch(tx, ds, p, task.ID, rows, selected, "scope_removed"); err != nil {
+			return err
+		}
+		return (&DataSourceRepository{db: tx}).PatchSyncSettings(ctx, updated, ds.Config, fields)
+	})
+}

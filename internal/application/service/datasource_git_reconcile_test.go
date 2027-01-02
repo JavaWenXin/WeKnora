@@ -4,6 +4,7 @@ import (
 	"crypto/md5"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -21,6 +22,9 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	sql, err := gitTestMigrations(t)
 	require.NoError(t, err)
 	require.NoError(t, db.Exec(string(sql)).Error)
+	migration, err := os.ReadFile("../../../migrations/sqlite/000065_git_disable.up.sql")
+	require.NoError(t, err)
+	require.NoError(t, db.Exec(string(migration)).Error)
 	ctx := types.WithCaller(h.writeCtx(), types.Caller{TenantID: h.tenant.ID, UserID: "u", Role: types.TenantRoleAdmin})
 	require.NoError(t, repository.NewTenantMemberRepository(db).Create(ctx, &types.TenantMember{TenantID: h.tenant.ID, UserID: "u", Role: types.TenantRoleAdmin}))
 	ds := &types.DataSource{ID: "source", Name: "docs", Type: types.ConnectorTypeGitRepo, Status: types.DataSourceStatusActive, TenantID: h.tenant.ID, KnowledgeBaseID: h.kb.ID, Config: types.JSON(`{"type":"git_repo","settings":{"provider":"gitea","repo_url":"https://git.example.org/team/demo.git","branch":"main","snapshot_authorized":true}}`)}
@@ -120,4 +124,63 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	require.Len(t, changed, 1)
 	require.Equal(t, replacement, changed[0].KnowledgeID)
 	require.Contains(t, changed[0].Content, cache.body)
+
+	present := cache.entries
+	cache.entries = []gitrepo.Entry{}
+	cache.head = strings.Repeat("f", 40)
+	task, err = s.SyncGitNow(ctx, ds.ID)
+	require.NoError(t, err)
+	process()
+	view, err = s.GetGitTask(ctx, ds.ID, task.PreviewID, 1, 10)
+	require.NoError(t, err)
+	require.Equal(t, "approval_required", view.Results[0].Reason)
+	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 1)
+	review, err := s.PreviewGit(ctx, ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	_, err = s.DisableGit(ctx, ds.ID, review.ID, []string{"atlas.md"})
+	require.NoError(t, err)
+	process()
+	require.Empty(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body))
+	cache.entries = present
+	cache.head = strings.Repeat("a", 40)
+	_, err = s.SyncGitNow(ctx, ds.ID)
+	require.NoError(t, err)
+	process()
+	restored := h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body)
+	require.Len(t, restored, 1)
+	require.Equal(t, replacement, restored[0].KnowledgeID)
+	require.Equal(t, changed[0].ID, restored[0].ID)
+
+	cache.body = "Another indexed document"
+	other := gitrepo.Entry{Path: "another.md", BlobID: strings.Repeat("b", 40), Size: int64(len(cache.body)), FileHash: fmt.Sprintf("%x", md5.Sum([]byte(cache.body)))}
+	cache.entries = []gitrepo.Entry{other, present[0]}
+	cache.head = strings.Repeat("1", 40)
+	task, err = s.SyncGitNow(ctx, ds.ID)
+	require.NoError(t, err)
+	process()
+	another := finish(task)
+	cache.entries = []gitrepo.Entry{other}
+	cache.head = strings.Repeat("2", 40)
+	task, err = s.SyncGitNow(ctx, ds.ID)
+	require.NoError(t, err)
+	process()
+	view, err = s.GetGitTask(ctx, ds.ID, task.PreviewID, 1, 10)
+	require.NoError(t, err)
+	require.Equal(t, "disabled", view.Results[1].Status)
+	remaining := h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body)
+	require.Len(t, remaining, 1)
+	require.Equal(t, another, remaining[0].KnowledgeID)
+
+	settings := types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"atlas.md"}}}
+	cache.entries = []gitrepo.Entry{}
+	_, err = s.ConfigureGitSync(ctx, ds.ID, settings)
+	require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
+	impact, err := s.PreviewGitSettings(ctx, ds.ID, settings)
+	require.NoError(t, err)
+	require.Equal(t, []string{"another.md"}, impact.ScopeRemoved)
+	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 1)
+	settings.PreviewID = impact.ID
+	_, err = s.ConfigureGitSync(ctx, ds.ID, settings)
+	require.NoError(t, err)
+	require.Empty(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body))
 }

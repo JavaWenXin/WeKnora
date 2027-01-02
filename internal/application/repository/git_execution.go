@@ -169,6 +169,11 @@ func (r *DataSourceRepository) SetGitResult(ctx context.Context, item types.GitP
 
 func (r *DataSourceRepository) FinishGitTask(ctx context.Context, id, from, status, reason string, generation int) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if from == "running" && status == "completed" {
+			if err := finishGitDisables(ctx, tx, id); err != nil {
+				return err
+			}
+		}
 		if from == "running" {
 			if err := checkGitLease(tx, id, generation); err != nil {
 				return err

@@ -118,7 +118,11 @@ func (r *DataSourceRepository) ApplyGitDisable(ctx context.Context, p *types.Git
 				return err
 			}
 		}
-		result := tx.Table("git_disable_items").Where("task_id=? AND status='queued'", t.ID).Updates(map[string]any{"status": "disabled", "disabled_at": time.Now().UTC()})
+		reason := "manual"
+		if p.Guarded {
+			reason = "source_deleted"
+		}
+		result := tx.Table("git_disable_items").Where("task_id=? AND status='queued'", t.ID).Updates(map[string]any{"status": "disabled", "reason": reason, "disabled_at": time.Now().UTC()})
 		if result.Error != nil {
 			return result.Error
 		}

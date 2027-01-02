@@ -19,7 +19,7 @@ func restoreGitSelection(ctx context.Context, tx *gorm.DB, ds *types.DataSource,
 			continue
 		}
 		b := previous[c.Path]
-		if b.DisabledTaskID != c.RestoreTaskID || b.Version != c.BindingVersion || b.IntentID != "" || b.ManuallyModified || b.DataSourceID != ds.ID {
+		if p.Automatic && !b.AutoDisabled || b.DisabledTaskID != c.RestoreTaskID || b.Version != c.BindingVersion || b.IntentID != "" || b.ManuallyModified || b.DataSourceID != ds.ID {
 			return types.ErrGitPreviewInvalid
 		}
 		if c.Kind == types.GitRestore && (c.BlobID != b.BlobID || c.FileHash != b.FileHash || b.ProcessingVersion != types.GitProcessingVersion) {
@@ -58,7 +58,7 @@ func restoreGitBatch(tx *gorm.DB, p *types.GitPreview, batch []gitDisableItem, u
 	for _, item := range stored {
 		byID[item.KnowledgeID] = item
 	}
-	docs, err := gitDocuments(tx.Where("id IN ?", ids), p.TenantID, p.KnowledgeBaseID, false)
+	docs, err := gitDocuments(tx.Where("id IN ?", ids), p.TenantID, p.KnowledgeBaseID, p.Automatic)
 	if err != nil {
 		return err
 	}

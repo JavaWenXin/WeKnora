@@ -143,6 +143,7 @@ type GitDocument struct {
 }
 
 type GitBinding struct {
+	AutoDisabled                                 bool   `json:"auto_disabled,omitempty" gorm:"-"`
 	DisabledTaskID                               string `json:"disabled_task_id,omitempty" gorm:"-"`
 	FingerprintVerified                          bool   `json:"-" gorm:"-"`
 	SourceURL                                    string
@@ -178,6 +179,8 @@ type GitCommit struct {
 }
 
 type GitPreview struct {
+	ScopeRemoved        []string    `json:"scope_removed,omitempty"`
+	Guarded             bool        `json:"guarded,omitempty"`
 	BranchScope         string      `json:"branch_scope,omitempty"`
 	History             []GitCommit `json:"history,omitempty"`
 	RewrittenFrom       string      `json:"rewritten_from,omitempty"`
