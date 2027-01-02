@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/datasource"
 	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -168,7 +169,17 @@ func validateGitBindings(rows []types.GitBinding) ([]types.GitBinding, error) {
 }
 
 func (s *DataSourceService) computeGitPreview(ctx context.Context, id string, include, exclude []string, separate ...string) (*types.GitPreview, error) {
-	in, out, rules, err := previewRules(include, exclude)
+	return s.computeGitSourcePreview(ctx, id, gitPreviewOptions{include: include, exclude: exclude, separate: separate})
+}
+
+type gitPreviewOptions struct {
+	include, exclude, separate []string
+	change                     *gitSettingsChange
+	automatic                  bool
+}
+
+func (s *DataSourceService) computeGitSourcePreview(ctx context.Context, id string, opts gitPreviewOptions) (*types.GitPreview, error) {
+	in, out, rules, err := previewRules(opts.include, opts.exclude)
 	if err != nil {
 		return nil, err
 	}
@@ -180,6 +191,7 @@ func (s *DataSourceService) computeGitPreview(ctx context.Context, id string, in
 	if !ok {
 		return nil, errGitBindings
 	}
+	change := opts.change
 	var previous []types.GitBinding
 	limit := utils.GetMaxFileSize()
 	load := func(ctx context.Context) (*types.DataSourceConfig, error) {
@@ -190,6 +202,26 @@ func (s *DataSourceService) computeGitPreview(ctx context.Context, id string, in
 		if err != nil {
 			return nil, err
 		}
+		if change == nil && source.current.ErrorMessage == repository.GitAuthorizationFailed {
+			return nil, datasource.ErrDataSourceNotFound
+		}
+		if change != nil {
+			if gitrepo.ConfigVersion(source.current, limit) != gitrepo.ConfigVersion(change.original, limit) {
+				return nil, types.ErrGitPreviewInvalid
+			}
+			source.current = change.updated
+			cfg = change.config
+			rows, err := reader.ReadGitBranchBindings(ctx, source.current)
+			if err != nil {
+				return nil, err
+			}
+			previous, err = validateGitBindings(rows)
+			if err != nil {
+				return nil, err
+			}
+			rules.SetPublishedBindings(id, previous)
+			return cfg, nil
+		}
 		previous, err = loadGitManifestBindings(ctx, reader, source.current, rules)
 		if err != nil {
 			return nil, err
@@ -197,6 +229,9 @@ func (s *DataSourceService) computeGitPreview(ctx context.Context, id string, in
 		return cfg, nil
 	}
 	m, err := s.gitCache.ReadManifest(ctx, source.tenant, id, load, rules, limit)
+	if err != nil && change == nil {
+		return nil, s.gitSnapshotFailure(ctx, source.current, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -209,10 +244,10 @@ func (s *DataSourceService) computeGitPreview(ctx context.Context, id string, in
 	if err != nil {
 		return nil, err
 	}
-	return buildGitPreview(ctx, ds, in, out, limit, m, previous, docs, separate)
+	return buildGitPreview(ctx, ds, in, out, limit, m, previous, docs, opts.separate, opts.automatic)
 }
 
-func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string, limit int64, m gitrepo.ManifestResult, previous []types.GitBinding, docs types.GitDocuments, separate []string) (*types.GitPreview, error) {
+func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string, limit int64, m gitrepo.ManifestResult, previous []types.GitBinding, docs types.GitDocuments, separate []string, automatic bool) (*types.GitPreview, error) {
 	preview := &types.GitPreview{
 		PublicationVersion: 1, CreateSeparate: append([]string(nil), separate...),
 		TenantID:         ds.TenantID,
@@ -240,6 +275,8 @@ func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string
 	if err != nil {
 		return nil, err
 	}
+	preview.BranchScope = gitDigest([]string{repo, branch})
+	preview.History = []types.GitCommit{{SHA: m.SHA, Parents: m.Parents, Root: m.RootCommit}}
 	disableReady := true
 	byPath := map[string]types.GitBinding{}
 	for _, b := range previous {
@@ -286,6 +323,9 @@ func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string
 	if disableReady && preview.Counts[types.GitPendingDisable] > 0 {
 		preview.DisableVersion = 1
 	}
+	if err := planGitVisibility(ds, preview, byPath, docs, automatic); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -297,6 +337,10 @@ func (s *DataSourceService) PreviewGit(ctx context.Context, id string, include, 
 	if err != nil {
 		return nil, err
 	}
+	return s.saveGitPreview(ctx, p)
+}
+
+func (s *DataSourceService) saveGitPreview(ctx context.Context, p *types.GitPreview) (*types.GitPreview, error) {
 	p.ID = uuid.NewString()
 	p.ExpiresAt = time.Now().UTC().Add(15 * time.Minute).Truncate(time.Microsecond)
 	store, ok := s.dsRepo.(interfaces.GitPreviewRepository)
@@ -357,10 +401,13 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 	if err != nil || task != nil {
 		return task, err
 	}
-	if !time.Now().Before(p.ExpiresAt) || !p.Confirmable || p.ZeroMatches {
+	if p.Automatic && ctx.Value(gitCheckKey{}) == nil {
 		return nil, types.ErrGitPreviewInvalid
 	}
-	if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval {
+	if !time.Now().Before(p.ExpiresAt) || !p.Confirmable || p.ZeroMatches && !p.Automatic {
+		return nil, types.ErrGitPreviewInvalid
+	}
+	if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval && !p.Automatic {
 		return nil, types.ErrGitRemovalRequired
 	}
 	task, created, err := s.withGitConfirmation(ctx, id, p, func(validate gitPreviewValidator) (*types.GitPreviewTask, error) {
@@ -372,7 +419,7 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 	if task.PublicationVersion == types.GitDisableTaskVersion {
 		return nil, types.ErrGitPreviewInvalid
 	}
-	if created && publish && task.Status == "queued" {
+	if created && publish && (task.Status == "queued" || task.Status == types.GitTaskWaiting) {
 		s.dispatchGit(task, false)
 	}
 	return task, nil
@@ -441,19 +488,28 @@ func (s *DataSourceService) verifyGitSnapshot(ctx context.Context, id string, p 
 			return err
 		}
 		validate := func(ds *types.DataSource, rows []types.GitBinding, docs types.GitDocuments) error {
-			if checkGitManual(ds) != nil || !ds.UpdatedAt.Equal(source.current.UpdatedAt) || !slices.Equal(ds.Config, source.current.Config) || limit != utils.GetMaxFileSize() {
+			if validateGitCheck(ctx, ds) != nil || checkGitManual(ds) != nil || !ds.UpdatedAt.Equal(source.current.UpdatedAt) || !slices.Equal(ds.Config, source.current.Config) || limit != utils.GetMaxFileSize() {
 				return types.ErrGitPreviewInvalid
 			}
 			previous, err := validateGitBindings(rows)
 			if err != nil {
 				return err
 			}
-			current, err := buildGitPreview(ctx, ds, in, out, limit, m, previous, docs, p.CreateSeparate)
+			current, err := buildGitPreview(ctx, ds, in, out, limit, m, previous, docs, p.CreateSeparate, p.Automatic)
 			if err != nil {
 				return err
 			}
 			current.ID, current.ExpiresAt = p.ID, p.ExpiresAt
 			current.PublicationCount = p.PublicationCount
+			current.Automatic = p.Automatic
+			if len(p.History) > 0 && reflect.DeepEqual(current.History[0], p.History[0]) {
+				current.History = p.History
+				current.RewrittenFrom = p.RewrittenFrom
+			}
+			if p.BranchScope == "" && len(p.History) == 0 {
+				current.BranchScope = ""
+				current.History = nil
+			}
 			if !reflect.DeepEqual(current, p) {
 				return types.ErrGitPreviewInvalid
 			}
@@ -465,7 +521,7 @@ func (s *DataSourceService) verifyGitSnapshot(ctx context.Context, id string, p 
 		return consumeErr
 	})
 	if err != nil && !errors.Is(err, errGitAlreadyConfirmed) {
-		return nil, false, err
+		return nil, false, s.gitSnapshotFailure(ctx, source.current, err)
 	}
 	if task == nil {
 		return nil, false, types.ErrGitPreviewInvalid

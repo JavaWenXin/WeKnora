@@ -21,6 +21,10 @@ import (
 
 type httpGitCache struct{ service.GitSnapshotCache }
 
+func (httpGitCache) ResolveHead(context.Context, *types.DataSourceConfig) (string, error) {
+	return strings.Repeat("a", 40), nil
+}
+
 type disableHTTPService struct {
 	*service.DataSourceService
 	t *testing.T
@@ -62,26 +66,30 @@ func (cache httpGitCache) WithManifest(ctx context.Context, tenant uint64, id st
 	return use(ctx, m)
 }
 
-func TestGitPreviewHTTP(t *testing.T) {
+func installGitHTTPFixture(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	for _, name := range []string{"000062_git_preview", "000063_git_publications", "000064_git_recovery", "000065_git_disable", "000066_git_disable_approval", "000067_git_task_history"} {
+		sql, err := os.ReadFile("../../migrations/sqlite/" + name + ".up.sql")
+		require.NoError(t, err)
+		require.NoError(t, db.Exec(string(sql)).Error)
+	}
+}
+
+func gitHTTPFixture(t *testing.T) (*gorm.DB, *gin.Engine, *types.Caller, func(string, string, string, int) string) {
+	t.Helper()
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "git.db")), &gorm.Config{})
 	require.NoError(t, err)
 	pool, err := db.DB()
 	require.NoError(t, err)
-	defer pool.Close()
+	t.Cleanup(func() { pool.Close() })
 	require.NoError(t, db.AutoMigrate(&types.DataSource{}, &types.TenantMember{}))
 	require.NoError(t, db.Exec(`CREATE TABLE knowledge_bases(id text PRIMARY KEY,tenant_id bigint,deleted_at timestamp)`).Error)
 	require.NoError(t, db.Exec(`INSERT INTO knowledge_bases VALUES (?,1,NULL)`, "kb").Error)
-	sql, err := os.ReadFile("../../migrations/sqlite/000062_git_preview.up.sql")
-	require.NoError(t, err)
-	require.NoError(t, db.Exec(string(sql)).Error)
-	sql, err = os.ReadFile("../../migrations/sqlite/000063_git_publications.up.sql")
-	require.NoError(t, err)
-	require.NoError(t, db.Exec(string(sql)).Error)
-	sql, err = os.ReadFile("../../migrations/sqlite/000064_git_recovery.up.sql")
-	require.NoError(t, err)
-	require.NoError(t, db.Exec(string(sql)).Error)
+	installGitHTTPFixture(t, db)
 	require.NoError(t, db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP,parse_status text DEFAULT 'completed',pending_subtasks_count integer DEFAULT 0,enable_status text DEFAULT 'enabled')`).Error)
 	require.NoError(t, db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp,index_status text DEFAULT 'ready',is_enabled boolean DEFAULT true)`).Error)
+	require.NoError(t, db.Exec("CREATE TABLE users(id text PRIMARY KEY,is_active boolean,deleted_at timestamp)").Error)
+	require.NoError(t, db.Exec("INSERT INTO users VALUES('u',true,NULL)").Error)
 	members := repository.NewTenantMemberRepository(db)
 	for _, user := range []string{"u", "other"} {
 		require.NoError(t, members.Create(t.Context(), &types.TenantMember{TenantID: 1, UserID: user, Role: types.TenantRoleAdmin}))
@@ -96,11 +104,16 @@ func TestGitPreviewHTTP(t *testing.T) {
 	r := newDataSourceTestRouter(h)
 	base := "/datasource/:id/git/previews"
 	r.POST(base, h.PreviewGit)
+	r.POST("/datasource/:id/git/reconcile", h.ReconcileGit)
+	r.POST("/datasource/:id/git/sync", h.SyncGitNow)
+	r.PUT("/datasource/:id/git/sync-settings", h.ConfigureGitSync)
+	r.POST("/datasource/:id/git/sync-settings/preview", h.PreviewGitSettings)
 	r.GET(base+"/:previewID", h.GetGitPreview)
 	r.POST(base+"/:previewID/confirm", h.ConfirmGit)
 	r.POST(base+"/:previewID/disable", h.DisableGit)
 	r.GET(base+"/:previewID/task", h.GetGitTask)
 	r.POST(base+"/:previewID/task/retry", h.RetryGit)
+	r.GET("/datasource/:id/git/tasks", h.GitHistory)
 	r.GET("/datasource/:id/git/tasks/latest", h.GetGitTask)
 	r.POST("/datasource/:id/sync", h.ManualSync)
 	caller := types.Caller{TenantID: 1, UserID: "u", Role: types.TenantRoleAdmin}
@@ -115,7 +128,66 @@ func TestGitPreviewHTTP(t *testing.T) {
 		require.NotContains(t, w.Body.String(), "repo_url")
 		return w.Body.String()
 	}
+	return db, r, &caller, call
+}
+
+const gitAutomaticPolicy = `{"branch":"main","snapshot_authorized":true,"policy":{"mode":"automatic","include":["**"]}}`
+
+func gitDisabledAuthorizerFixture(t *testing.T) (*gorm.DB, *types.Caller, func(string, string, string, int) string) {
+	t.Helper()
+	db, _, caller, call := gitHTTPFixture(t)
+	call("PUT", "/git/sync-settings", gitAutomaticPolicy, 200)
+	require.NoError(t, db.Exec("UPDATE users SET is_active=false WHERE id='u'").Error)
+	require.NoError(t, db.Exec("INSERT INTO users VALUES('other',true,NULL)").Error)
+	caller.UserID = "other"
+	caller.Role = types.TenantRoleOwner
+	return db, caller, call
+}
+
+func TestGitSyncPauseFailureHTTP(t *testing.T) {
+	db, _, call := gitDisabledAuthorizerFixture(t)
+	require.NoError(t, db.Exec(`CREATE TRIGGER fail_pause BEFORE UPDATE ON data_sources
+		WHEN NEW.error_message='git_authorization_failed' BEGIN SELECT RAISE(ABORT, 'pause failed'); END`).Error)
+	require.JSONEq(t, `{"error":"git_preview_failed"}`, call("POST", "/git/sync", `{}`, 500))
+}
+
+func TestGitSyncAuthorizationHTTP(t *testing.T) {
+	db, caller, call := gitDisabledAuthorizerFixture(t)
+	caller.TenantID = 2
+	require.JSONEq(t, `{"error":"git_preview_not_found"}`, call("POST", "/git/sync", `{}`, 404))
+	caller.TenantID = 1
+	require.JSONEq(t, `{"error":"git_authorization_failed"}`, call("POST", "/git/sync", `{}`, 409))
+	caller.Role = types.TenantRoleViewer
+	require.JSONEq(t, `{"error":"git_preview_not_found"}`, call("POST", "/git/sync", `{}`, 404))
+	caller.Role = types.TenantRoleOwner
+	require.NoError(t, db.Exec("UPDATE users SET is_active=false WHERE id='other'").Error)
+	require.JSONEq(t, `{"error":"git_preview_not_found"}`, call("POST", "/git/sync", `{}`, 404))
+	require.NoError(t, db.Exec("UPDATE users SET is_active=true WHERE id='other'").Error)
+	require.JSONEq(t, `{"error":"git_authorization_failed"}`, call("POST", "/git/sync", `{}`, 409))
+	call("PUT", "/git/sync-settings", gitAutomaticPolicy, 200)
+	call("POST", "/git/sync", `{}`, 202)
+}
+
+func TestGitPreviewHTTP(t *testing.T) {
+	db, r, caller, call := gitHTTPFixture(t)
+	repo := repository.NewDataSourceRepository(db).(*repository.DataSourceRepository)
 	call("POST", "/sync", "{}", 400)
+	call("POST", "/git/sync", `{"confirm_removal":true}`, 400)
+	require.Contains(t, call("POST", "/git/sync", `{}`, 202), `"status":"preview"`)
+	require.Contains(t, call("POST", "/git/reconcile", `{}`, 200), `"confirmable":true`)
+	policy := `{"branch":"main","snapshot_authorized":true,"policy":{"mode":"automatic","include":["**"],"sync_deletions":false}}`
+	caller.Role = types.TenantRoleViewer
+	call("PUT", "/git/sync-settings", policy, 404)
+	call("POST", "/git/sync", `{}`, 404)
+	call("POST", "/git/reconcile", `{}`, 404)
+	caller.Role = types.TenantRoleAdmin
+	call("PUT", "/git/sync-settings", `{"branch":"main","policy":{"mode":"automatic","include":["**"]}}`, 400)
+	call("PUT", "/git/sync-settings", `{"branch":"main","snapshot_authorized":true,"policy":{"mode":"automatic","include":["**"],"schedule":"* * * * * *"}}`, 400)
+	require.Contains(t, call("PUT", "/git/sync-settings", policy, 200), `"sync_deletions":false`)
+	call("PUT", "/git/sync-settings", `{"repo_url":"https://example.org/b.git","branch":"main","snapshot_authorized":true,"policy":{"mode":"manual"}}`, 400)
+	branch := strings.Replace(policy, "main", "release", 1)
+	call("PUT", "/git/sync-settings", branch, 409)
+	require.Contains(t, call("POST", "/git/sync-settings/preview", branch, 200), `"confirmable":false`)
 	call("POST", "/git/previews?page_size=101", "{}", 400)
 	call("POST", "/git/previews", `{"include":["**"],"user_id":"u"}`, 400)
 	call("POST", "/git/previews", `{"include":[]}`, 400)
@@ -129,16 +201,17 @@ func TestGitPreviewHTTP(t *testing.T) {
 	path := "/git/previews/" + p.ID
 	require.Contains(t, call("GET", path+"?page=2&page_size=1", "", 200), "b.md")
 	require.Contains(t, call("GET", path, "", 200), `"page_size":50`)
-	for _, body := range []string{`{}`, `{"confirm_removal":true}`, `{"paths":null}`, `{"paths":[]}`, `{"paths":["../a.md"]}`, `{"paths":["a.md","a.md"]}`, `{"paths":["a.md"],"paths":["b.md"]}`, `{"paths":["a.md"],"user_id":"u"}`} {
+	for _, body := range []string{`{}`, `{"confirm_removal":true}`, `{"all_guarded":false}`, `{"all_guarded":true,"paths":[]}`, `{"paths":null}`, `{"paths":[]}`, `{"paths":["../a.md"]}`, `{"paths":["a.md","a.md"]}`, `{"paths":["a.md"],"paths":["b.md"]}`, `{"paths":["a.md"],"user_id":"u"}`} {
 		call("POST", path+"/disable", body, 400)
 	}
+	call("POST", path+"/disable", `{"all_guarded":true}`, 409)
 	call("POST", path+"/disable", `{"paths":["a.md"]}`, 409)
 	call("POST", path+"/confirm", `{"include":["b.md"]}`, 400)
 	responses := make(chan *httptest.ResponseRecorder, 2)
 	start := make(chan struct{})
 	for range 2 {
 		req := withDSCtx(httptest.NewRequest("POST", "/datasource/s"+path+"/confirm", strings.NewReader(`{"confirm_removal":false}`)), 1)
-		req = req.WithContext(types.WithCaller(req.Context(), caller))
+		req = req.WithContext(types.WithCaller(req.Context(), *caller))
 		go func() { w := httptest.NewRecorder(); <-start; r.ServeHTTP(w, req); responses <- w }()
 	}
 	close(start)
@@ -154,9 +227,24 @@ func TestGitPreviewHTTP(t *testing.T) {
 	call("POST", "/git/previews", `{"include":["**"],"create_separate":["b.md"]}`, 400)
 	require.Contains(t, call("GET", path+"/task", "", 200), `"status":"pending"`)
 	call("GET", "/git/tasks/latest", "", 404)
-	var fresh types.GitPreview
-	require.NoError(t, json.Unmarshal([]byte(call("POST", "/git/previews", `{"include":["**"]}`, 200)), &fresh))
-	require.Contains(t, call("POST", "/git/previews/"+fresh.ID+"/confirm", `{"confirm_publish":true}`, 200), `"status":"queued"`)
+	var automatic types.GitPreviewTask
+	require.NoError(t, json.Unmarshal([]byte(call("POST", "/git/sync", `{}`, 202)), &automatic))
+	require.Equal(t, "queued", automatic.Status)
+	require.NotEmpty(t, automatic.PreviewID)
+	require.Contains(t, call("POST", "/git/reconcile", `{}`, 202), `"status":"queued"`)
+
+	call("GET", "/git/tasks?page_size=101", "", 400)
+	history := call("GET", "/git/tasks?page_size=1", "", 200)
+	require.Contains(t, history, automatic.PreviewID)
+	require.Contains(t, history, `"total":1`)
+	require.NotContains(t, history, "api_key_id")
+	require.NotContains(t, history, "scope_digest")
+	caller.UserID = "other"
+	require.Contains(t, call("GET", "/git/tasks", "", 200), `"total":1`)
+	caller.UserID = "u"
+	caller.Role = types.TenantRoleViewer
+	call("GET", "/git/tasks", "", 404)
+	caller.Role = types.TenantRoleAdmin
 	var latest types.GitTaskView
 	require.NoError(t, json.Unmarshal([]byte(call("GET", "/git/tasks/latest?page=2&page_size=1", "", 200)), &latest))
 	require.Equal(t, "queued", latest.Status)
@@ -171,11 +259,12 @@ func TestGitPreviewHTTP(t *testing.T) {
 	require.Len(t, latest.Results, 1)
 	require.Equal(t, "queued", latest.Results[0].Status)
 	require.Empty(t, latest.Results[0].Reason)
-	require.NoError(t, db.Exec("CREATE TABLE users(id text PRIMARY KEY,is_active boolean,deleted_at timestamp)").Error)
-	require.NoError(t, db.Exec("INSERT INTO users VALUES('u',true,NULL)").Error)
 	_, started, err := repo.StartGitTask(t.Context(), latest.ID, "queued", 0)
 	require.NoError(t, err)
 	require.NoError(t, repo.FinishGitTask(t.Context(), latest.ID, "running", "failed", "submission_failed", started.Generation))
+	history = call("GET", "/git/tasks", "", 200)
+	require.Contains(t, history, `"alerts":["conflict"]`)
+	require.Contains(t, history, `"results":{"failed":1,"skipped":1}`)
 	confirmNext := func() string {
 		t.Helper()
 		var next types.GitPreview
@@ -186,17 +275,18 @@ func TestGitPreviewHTTP(t *testing.T) {
 	caller.UserID = "other"
 	other := confirmNext()
 	require.NotContains(t, call("GET", "/git/tasks/latest", "", 200), "previous_failed_preview_id")
-	call("GET", "/git/previews/"+fresh.ID+"/task", "", 404)
+	require.Contains(t, call("GET", "/git/previews/"+automatic.PreviewID+"/task", "", 200), `"retryable":false`)
+	call("GET", "/git/previews/"+automatic.PreviewID, "", 404)
 	caller.UserID = "u"
 	for range 2 {
 		next := confirmNext()
 		data := call("GET", "/git/tasks/latest", "", 200)
 		require.Contains(t, data, `"preview_id":"`+next+`"`)
-		require.Contains(t, data, `"previous_failed_preview_id":"`+fresh.ID+`"`)
+		require.Contains(t, data, `"previous_failed_preview_id":"`+automatic.PreviewID+`"`)
 		require.NotContains(t, data, other)
 	}
-	require.Contains(t, call("GET", "/git/previews/"+fresh.ID+"/task?page=2&page_size=1", "", 200), `"retryable":true`)
-	retryPath := "/git/previews/" + fresh.ID + "/task/retry"
+	require.Contains(t, call("GET", "/git/previews/"+automatic.PreviewID+"/task?page=2&page_size=1", "", 200), `"retryable":true`)
+	retryPath := "/git/previews/" + automatic.PreviewID + "/task/retry"
 	retryBody := `{"ordinal":1,"generation":1}`
 	caller.UserID = "other"
 	call("POST", retryPath, retryBody, 409)

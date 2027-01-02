@@ -32,6 +32,7 @@ type DataSourceResponse struct {
 	SyncDeletions        bool                 `json:"sync_deletions" extensions:"x-agent"`
 	LastSyncAt           *time.Time           `json:"last_sync_at" extensions:"x-agent"`
 	LastSyncCursor       json.RawMessage      `json:"last_sync_cursor,omitempty"`
+	GitAlerts            []string             `json:"git_alerts,omitempty"`
 	LastSyncResult       json.RawMessage      `json:"last_sync_result,omitempty"`
 	ErrorMessage         string               `json:"error_message,omitempty"`
 	SyncLogRetentionDays int                  `json:"sync_log_retention_days"`
@@ -47,6 +48,7 @@ type DataSourceResponse struct {
 // DataSourceConfigDTO is types.DataSourceConfig with the Credentials map
 // removed by construction. Type, ResourceIDs and Settings remain visible.
 type DataSourceConfigDTO struct {
+	GitSync     *types.GitSyncPolicy   `json:"git_sync,omitempty"`
 	Type        string                 `json:"type"`
 	ResourceIDs []string               `json:"resource_ids,omitempty" extensions:"x-agent"`
 	Settings    map[string]interface{} `json:"settings,omitempty"`
@@ -66,8 +68,34 @@ func NewDataSourceResponse(ds *types.DataSource) *DataSourceResponse {
 			ResourceIDs: parsed.ResourceIDs,
 			Settings:    parsed.Settings,
 		}
+		if ds.Type == types.ConnectorTypeGitRepo {
+			cfgDTO.GitSync = parsed.GitSync
+		}
 		enrichRSSFeedURLsInSettings(ds.Type, parsed, cfgDTO)
 		configured = parsed.HasConfiguredCredentials(ds.Type)
+	}
+	result := json.RawMessage(ds.LastSyncResult)
+	if ds.Type == types.ConnectorTypeGitRepo && len(result) > 0 {
+		var state struct {
+			Retry *struct {
+				At    time.Time `json:"at"`
+				Count int       `json:"count"`
+			} `json:"retry,omitempty"`
+			PreviewID    string     `json:"preview_id,omitempty"`
+			CheckedAt    *time.Time `json:"checked_at,omitempty"`
+			Trigger      string     `json:"trigger,omitempty"`
+			AuthorizedBy string     `json:"authorized_by,omitempty"`
+			Status       string     `json:"status,omitempty"`
+			Pending      bool       `json:"pending,omitempty"`
+		}
+		if json.Unmarshal(result, &state) == nil {
+			if state.CheckedAt != nil && state.CheckedAt.IsZero() {
+				state.CheckedAt = nil
+			}
+			result, _ = json.Marshal(state)
+		} else {
+			result = nil
+		}
 	}
 	return &DataSourceResponse{
 		ID:                   ds.ID,
@@ -83,7 +111,8 @@ func NewDataSourceResponse(ds *types.DataSource) *DataSourceResponse {
 		SyncDeletions:        ds.SyncDeletions,
 		LastSyncAt:           ds.LastSyncAt,
 		LastSyncCursor:       json.RawMessage(ds.LastSyncCursor),
-		LastSyncResult:       json.RawMessage(ds.LastSyncResult),
+		GitAlerts:            ds.GitAlerts,
+		LastSyncResult:       result,
 		ErrorMessage:         ds.ErrorMessage,
 		SyncLogRetentionDays: ds.SyncLogRetentionDays,
 		CreatedAt:            ds.CreatedAt,

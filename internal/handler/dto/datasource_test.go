@@ -154,3 +154,19 @@ func TestDataSourceResponse_NoConfig(t *testing.T) {
 	// No config jsonb stored → no config object in the response.
 	assert.NotContains(t, string(body), `"config":`)
 }
+
+func TestGitScheduleResponse(t *testing.T) {
+	ds := &types.DataSource{Type: types.ConnectorTypeGitRepo, LastSyncResult: types.JSON(`{"lease":"private","pending_key":12,"pending_user":"other","version":"internal","checked_at":"2027-01-02T00:00:00Z","status":"checking","pending":true}`)}
+	response := NewDataSourceResponses([]*types.DataSource{ds})[0]
+	assert.JSONEq(t, `{"checked_at":"2027-01-02T00:00:00Z","status":"checking","pending":true}`, string(response.LastSyncResult))
+}
+
+func TestGitRetryResponse(t *testing.T) {
+	ds := &types.DataSource{Type: types.ConnectorTypeGitRepo, LastSyncResult: types.JSON(`{"retry":{"key":42,"version":"private","user":"actor","target":"internal","at":"2027-01-02T00:00:00Z","count":2}}`)}
+	assert.JSONEq(t, `{"retry":{"at":"2027-01-02T00:00:00Z","count":2}}`, string(NewDataSourceResponse(ds).LastSyncResult))
+}
+
+func TestGitQueuedPreviewResponse(t *testing.T) {
+	ds := &types.DataSource{Type: types.ConnectorTypeGitRepo, LastSyncResult: types.JSON(`{"status":"preview","preview_id":"selected","active":{"user":"private","key":1},"lease":"secret","pending_user":"private"}`)}
+	assert.JSONEq(t, `{"status":"preview","preview_id":"selected"}`, string(NewDataSourceResponses([]*types.DataSource{ds})[0].LastSyncResult))
+}

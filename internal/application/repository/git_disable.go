@@ -26,6 +26,13 @@ type gitDisableItem struct {
 	Reason                        string `json:"-"`
 }
 
+func authorizeGitDisable(ctx context.Context, tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, keyID uint64) error {
+	if err := authorizeGitPolicy(ctx, tx, ds, p); err != nil {
+		return err
+	}
+	return authorizeGitActor(ctx, tx, ds, p, keyID)
+}
+
 func disableDigest(p *types.GitPreview, t *types.GitPreviewTask, items []gitDisableItem) string {
 	data, _ := json.Marshal(items)
 	return gitChangeDigest(gitScopeDigest(p, t), -1, string(data))
@@ -49,11 +56,15 @@ func (r *DataSourceRepository) ConsumeGitDisable(ctx context.Context, p *types.G
 	}
 	var task *types.GitPreviewTask
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		waiting, err := gitShouldWait(tx, p.DataSourceID, "")
+		if err != nil {
+			return err
+		}
 		ds, err := lockGitPublication(tx, p.TenantID, p.KnowledgeBaseID, p.DataSourceID)
 		if err != nil {
 			return err
 		}
-		if err := authorizeGitActor(ctx, tx, ds, p, keyID); err != nil {
+		if err := authorizeGitDisable(ctx, tx, ds, p, keyID); err != nil {
 			return err
 		}
 		current, existing, err := loadGitPreview(tx, p)
@@ -119,7 +130,7 @@ func (r *DataSourceRepository) ConsumeGitDisable(ctx context.Context, p *types.G
 			items[i].TaskID = task.ID
 		}
 		task.ScopeDigest = disableDigest(p, task, items)
-		if err := tx.Create(task).Error; err != nil {
+		if err := createGitTask(tx, ds, p, task); err != nil {
 			return err
 		}
 		res = tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(items, 90)
@@ -128,6 +139,9 @@ func (r *DataSourceRepository) ConsumeGitDisable(ctx context.Context, p *types.G
 		}
 		if res.RowsAffected != int64(len(items)) {
 			return types.ErrGitPreviewInvalid
+		}
+		if waiting {
+			return deferGitTask(tx, task)
 		}
 		return nil
 	})
@@ -146,7 +160,11 @@ func (r *DataSourceRepository) ConsumeGitDisable(ctx context.Context, p *types.G
 
 func gitPublicationCount(tx *gorm.DB, p *types.GitPreview) (int64, error) {
 	var count int64
-	err := tx.Table("git_preview_tasks t").Joins("JOIN git_previews p ON p.id=t.preview_id").Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND t.publication_version=1", p.TenantID, p.KnowledgeBaseID, p.DataSourceID).Count(&count).Error
+	// 历史清理不能让旧预览的发布计数再次匹配。两个计数必须来自同一数据库快照。
+	err := tx.Raw(`SELECT (SELECT count(*) FROM git_preview_tasks t JOIN git_previews p ON p.id=t.preview_id
+ WHERE p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND t.publication_version=1)
+ + COALESCE((SELECT retired_count FROM git_retired_publications WHERE tenant_id=? AND knowledge_base_id=? AND data_source_id=?),0)`,
+		p.TenantID, p.KnowledgeBaseID, p.DataSourceID, p.TenantID, p.KnowledgeBaseID, p.DataSourceID).Scan(&count).Error
 	return count, err
 }
 

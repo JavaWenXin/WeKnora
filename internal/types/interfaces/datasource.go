@@ -9,9 +9,14 @@ import (
 
 // DataSourceService defines the interface for data source management operations
 type DataSourceService interface {
+	PreviewGitSettings(context.Context, string, types.GitSyncSettings) (*types.GitPreview, error)
+	ReconcileGit(context.Context, string) (*types.GitPreview, *types.GitPreviewTask, error)
+	SyncGitNow(context.Context, string) (*types.GitPreviewTask, error)
+	ConfigureGitSync(context.Context, string, types.GitSyncSettings) (*types.GitSyncPolicy, error)
 	DisableGit(context.Context, string, string, []string) (*types.GitPreviewTask, error)
 	PublishGit(context.Context, string, string, bool) (*types.GitPreviewTask, error)
 	RetryGit(context.Context, string, string, int, int) (*types.GitPreviewTask, error)
+	GitHistory(context.Context, string, int, int) (*types.GitHistory, error)
 	GetGitTask(context.Context, string, string, int, int) (*types.GitTaskView, error)
 	ProcessGitPublication(context.Context, *asynq.Task) error
 	PreviewGit(ctx context.Context, id string, include, exclude []string, createSeparate ...string) (*types.GitPreview, error)
@@ -111,6 +116,7 @@ type GitDisableRepository interface {
 }
 
 type GitPreviewRepository interface {
+	ReadGitBranchBindings(context.Context, *types.DataSource) ([]types.GitBinding, error)
 	ReadGitDocuments(ctx context.Context, ds *types.DataSource, bindings []types.GitBinding) (types.GitDocuments, error)
 	CheckGitPreviewMember(ctx context.Context, tenant uint64, user string) error
 	ReadGitBindings(ctx context.Context, tenant uint64, kb, source string) ([]types.GitBinding, error)

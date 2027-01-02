@@ -133,6 +133,7 @@ type DataSource struct {
 	TotalItemsSynced int64 `json:"total_items_synced" gorm:"-"`
 
 	// Latest sync log (not stored in DB, populated on query)
+	GitAlerts     []string `json:"-" gorm:"-"`
 	LatestSyncLog *SyncLog `json:"latest_sync_log" gorm:"-"`
 }
 
@@ -224,6 +225,8 @@ func (s *SyncLog) BeforeCreate(tx *gorm.DB) error {
 // included in API responses — handlers serialize via dto.NewDataSourceResponse
 // which strips the Credentials map by construction.
 type DataSourceConfig struct {
+	GitSync *GitSyncPolicy `json:"git_sync,omitempty"`
+
 	// Common fields applicable to most connectors
 	Type string `json:"type"`
 

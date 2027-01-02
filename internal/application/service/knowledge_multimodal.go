@@ -60,6 +60,9 @@ func (s *knowledgeService) UpdateImageInfo(
 	if err != nil {
 		return err
 	}
+	if knowledge.Channel == types.ConnectorTypeGitRepo {
+		return gitReadOnlyError()
+	}
 	imageInfo = common.CleanInvalidUTF8(imageInfo)
 	var images []*types.ImageInfo
 	if err := json.Unmarshal([]byte(imageInfo), &images); err != nil {

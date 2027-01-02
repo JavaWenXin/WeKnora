@@ -39,7 +39,7 @@ func validateGitConfig(name string, cfg *types.DataSourceConfig) error {
 	}
 	token, _ := cfg.Credentials["access_token"].(string)
 	if len(cfg.Credentials) > 0 && (len(cfg.Credentials) != 1 || strings.TrimSpace(token) == "" ||
-		strings.HasPrefix(token, utils.EncPrefix) || strings.Contains(name, token)) {
+		strings.HasPrefix(token, utils.EncPrefix) || strings.Contains(name, token) || gitRulesContainToken(cfg.GitSync, token)) {
 		return datasource.ErrInvalidConfig
 	}
 	for _, key := range []string{"provider", "repo_url", "branch"} {
@@ -209,6 +209,7 @@ func (s *DataSourceService) ValidateGitCredentials(ctx context.Context, kbID str
 }
 
 type GitSnapshotCache interface {
+	ResolveHead(context.Context, *types.DataSourceConfig) (string, error)
 	ReadConfirmed(context.Context, uint64, string, func(context.Context) (*types.DataSourceConfig, error), string, map[string]string, int64) (map[string][]byte, error)
 	ReadManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64) (gitrepo.ManifestResult, error)
 	WithManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64, use func(context.Context, gitrepo.ManifestResult) error) error

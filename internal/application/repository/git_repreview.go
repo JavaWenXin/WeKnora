@@ -12,9 +12,28 @@ const gitExpiredNativeFailure = `r.status='failed' AND r.reason IN ('native_fail
  AND EXISTS (SELECT 1 FROM git_publish_results lost WHERE lost.task_id=r.task_id AND lost.status='failed' AND lost.reason='preview_required')`
 
 func gitPreviewDocuments(ctx context.Context, tx *gorm.DB, ds *types.DataSource, bindings []types.GitBinding) (types.GitDocuments, error) {
-	docs, err := gitDocuments(tx, ds.TenantID, ds.KnowledgeBaseID)
+	docs, err := gitDocuments(tx, ds.TenantID, ds.KnowledgeBaseID, preserveGitTags(ds))
 	if err != nil || len(docs.External) == 0 {
 		return docs, err
+	}
+	if len(bindings) > 0 {
+		byPath := make(map[string]*types.GitBinding, len(bindings))
+		for i := range bindings {
+			b := &bindings[i]
+			if b.Owned {
+				b.FingerprintVerified = false
+				byPath[b.Path] = b
+			}
+		}
+		scope := &types.GitPreview{TenantID: ds.TenantID, KnowledgeBaseID: ds.KnowledgeBaseID, DataSourceID: ds.ID}
+		if err := verifiedGitPublications(tx, scope, func(name, sha string, version uint64) error {
+			if b := byPath[name]; b != nil && b.PublishedSHA == sha && b.Version == version {
+				b.FingerprintVerified = true
+			}
+			return nil
+		}); err != nil {
+			return docs, err
+		}
 	}
 	user := types.CallerFromContext(ctx).UserID
 	var candidates []struct{ TaskID, KnowledgeID, ExternalID string }

@@ -275,6 +275,7 @@ const ocrHtml = computed(() => renderDocumentPreviewMarkdown(current.value?.ocr_
 const sectionId = useId()
 const captionExpanded = ref(true)
 const ocrExpanded = ref(true)
+const canEditEvidence = computed(() => props.canEdit && !current.value?.body_read_only)
 const captionEditor = ref<InstanceType<typeof ImageEvidenceEditor> | null>(null)
 const ocrEditor = ref<InstanceType<typeof ImageEvidenceEditor> | null>(null)
 watch(() => current.value?.id, () => {
@@ -458,7 +459,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
               </h3>
               <div v-if="current.caption" class="igv-section__actions">
                 <button
-                  v-if="canEdit"
+                  v-if="canEditEvidence"
                   type="button"
                   class="igv-section-action"
                   :title="t('common.edit')"
@@ -478,7 +479,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
                 <div v-if="current.caption" class="igv-markdown" v-html="captionHtml" />
                 <p v-else class="igv-text is-muted">{{ t(`${NS}.noCaption`) }}</p>
               </template>
-              <ImageEvidenceEditor v-if="canEdit && current.caption" ref="captionEditor" :image="current" field="caption" @saved="emit('saved')" />
+              <ImageEvidenceEditor v-if="canEditEvidence && current.caption" ref="captionEditor" :image="current" field="caption" @saved="emit('saved')" />
             </div>
           </section>
 
@@ -498,7 +499,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
               </h3>
               <div v-if="current.ocr_text" class="igv-section__actions">
                 <button
-                  v-if="canEdit"
+                  v-if="canEditEvidence"
                   type="button"
                   class="igv-section-action"
                   :title="t('common.edit')"
@@ -518,7 +519,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
                 <div v-if="current.ocr_text" class="igv-markdown" v-html="ocrHtml" />
                 <p v-else class="igv-text is-muted">{{ t(`${NS}.noOcr`) }}</p>
               </template>
-              <ImageEvidenceEditor v-if="canEdit && current.ocr_text" ref="ocrEditor" :image="current" field="ocr_text" @saved="emit('saved')" />
+              <ImageEvidenceEditor v-if="canEditEvidence && current.ocr_text" ref="ocrEditor" :image="current" field="ocr_text" @saved="emit('saved')" />
             </div>
           </section>
 

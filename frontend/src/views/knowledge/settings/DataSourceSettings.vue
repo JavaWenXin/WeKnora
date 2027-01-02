@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { gitSyncNotice } from './gitSyncResult'
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { useI18n } from 'vue-i18n'
@@ -7,6 +8,7 @@ import {
   listDataSources,
   deleteDataSource,
   triggerSync,
+  syncGitNow,
   pauseDataSource,
   resumeDataSource,
   type DataSource,
@@ -35,9 +37,60 @@ const loading = ref(false)
 const editorVisible = ref(false)
 const editingDs = ref<DataSource | null>(null)
 const previewId = ref('')
-const { available: gitAvailable, checkSession } = useGitSession()
-function openGitPreview(id: string) {
-  if (checkSession()) previewId.value = id
+const generatedPreview = ref('')
+const initialAction = ref('')
+const { available: gitAvailable, checkSession, sessionGuard } = useGitSession()
+const syncingGit = ref(new Set<string>())
+function needsGitAuthorization(ds: DataSource) {
+  return ds.type === 'git_repo' && ds.error_message === 'git_authorization_failed'
+}
+
+async function runGit(ds: DataSource) {
+  if (!checkSession() || syncingGit.value.has(ds.id)) return
+  const current = sessionGuard()
+  syncingGit.value.add(ds.id)
+  try {
+    const result = await syncGitNow(ds.id, current)
+    if (!current()) return
+    const notice = gitSyncNotice(result)
+    if (notice) MessagePlugin.info(t(notice))
+    else openGitPreview(ds.id, result.status === 'preview' ? result.preview_id : '')
+    await loadList(true)
+  } catch (cause) {
+    if (current()) {
+      const code = (cause as { error?: string })?.error
+      MessagePlugin.error(t(code === 'git_authorization_failed' ? 'datasource.gitRepo.authFailed' : 'datasource.syncFailed'))
+      await loadList(true)
+    }
+  } finally {
+    syncingGit.value.delete(ds.id)
+  }
+}
+const gitAlertLabels: Record<string, string> = {
+  git_retry_exhausted: 'datasource.gitRepo.retryExhausted',
+  git_authorization_failed: 'datasource.gitRepo.authFailed',
+  approval_required: 'datasource.gitRepo.approval_required',
+  conflict: 'datasource.gitRepo.conflict',
+  git_check_failed: 'datasource.syncFailed',
+  git_paused: 'datasource.gitRepo.abnormalPause',
+}
+
+function gitAlerts(ds: DataSource) {
+  const codes = new Set([...(ds.git_alerts ?? []), ds.error_message ?? ''])
+  return [...codes].filter(code => Object.hasOwn(gitAlertLabels, code))
+}
+
+function handleGitAlert(ds: DataSource, code: string) {
+  if (!checkSession()) return
+  if (needsGitAuthorization(ds) || code === 'git_paused') return openEdit(ds)
+  openGitPreview(ds.id, '', code === 'approval_required' ? code : 'history')
+}
+
+function openGitPreview(id: string, generated = '', action = '') {
+  if (!checkSession()) return
+  initialAction.value = action
+  generatedPreview.value = generated
+  previewId.value = id
 }
 const previewSource = computed(() => dataSources.value.find(ds =>
   ds.id === previewId.value && ds.type === 'git_repo' && ds.knowledge_base_id === props.kbId && gitAvailable.value,
@@ -78,7 +131,8 @@ async function loadList(silent = false) {
     }
     emit('count', dataSources.value.length)
 
-    const hasRunningSync = dataSources.value.some(ds => ds.latest_sync_log?.status === 'running')
+    const hasRunningSync = dataSources.value.some(ds => ds.latest_sync_log?.status === 'running' ||
+      (ds.type === 'git_repo' && (ds.last_sync_result?.retry || ds.last_sync_result?.pending || ['checking', 'publishing'].includes(ds.last_sync_result?.status))))
     if (hasRunningSync) {
       schedulePolling()
     } else {
@@ -239,10 +293,10 @@ onBeforeUnmount(() => {
 
       <div v-else-if="!loading" class="ds-grid">
         <component
-          :is="canManageDataSource ? 'button' : 'div'"
+          :is="canManageDataSource && ds.type !== 'git_repo' ? 'button' : 'div'"
           v-for="ds in dataSources"
           :key="ds.id"
-          :type="canManageDataSource ? 'button' : undefined"
+          :type="canManageDataSource && ds.type !== 'git_repo' ? 'button' : undefined"
           :class="['ds-card', `ds-card--${ds.type}`, { 'ds-card--clickable': canManageDataSource }]"
           @click="canManageDataSource ? openEdit(ds) : undefined"
         >
@@ -266,13 +320,20 @@ onBeforeUnmount(() => {
                   <template #dropdown>
                     <t-dropdown-menu>
                       <t-dropdown-item v-if="canManageDataSource" @click="openEdit(ds)">
-                        <t-icon name="edit" /> {{ t('datasource.edit') }}
+                        <t-icon name="edit" /> {{ t(needsGitAuthorization(ds) ? 'datasource.gitRepo.reauthorize' : 'datasource.edit') }}
                       </t-dropdown-item>
                       <t-dropdown-item
                         v-if="gitAvailable && ds.type === 'git_repo'"
-                        @click="openGitPreview(ds.id)"
+                        @click="openGitPreview(ds.id, ds.last_sync_result?.status === 'preview' ? ds.last_sync_result.preview_id : '')"
                       >
                         <t-icon name="browse" /> {{ t('datasource.gitRepo.openPreview') }}
+                      </t-dropdown-item>
+                      <t-dropdown-item
+                        v-if="gitAvailable && ds.type === 'git_repo' && !needsGitAuthorization(ds)"
+                        :disabled="syncingGit.has(ds.id)"
+                        @click="runGit(ds)"
+                      >
+                        <t-icon name="refresh" /> {{ t('datasource.syncNow') }}
                       </t-dropdown-item>
                       <t-dropdown-item
                         v-else-if="canManageDataSource && ds.type !== 'git_repo'"
@@ -282,7 +343,10 @@ onBeforeUnmount(() => {
                         <t-icon name="refresh" :class="{ 'ds-icon-spin': isSyncRunning(ds) }" />
                         {{ isSyncRunning(ds) ? t('datasource.logStatus.running') : t('datasource.syncNow') }}
                       </t-dropdown-item>
-                      <t-dropdown-item @click="openLogs(ds)">
+                      <t-dropdown-item v-if="ds.type === 'git_repo' && gitAvailable" @click="openGitPreview(ds.id, '', 'history')">
+                        <t-icon name="root-list" /> {{ t('datasource.gitRepo.history') }}
+                      </t-dropdown-item>
+                      <t-dropdown-item v-else-if="ds.type !== 'git_repo'" @click="openLogs(ds)">
                         <t-icon name="root-list" /> {{ t('datasource.logs') }}
                       </t-dropdown-item>
                       <t-dropdown-item
@@ -292,7 +356,7 @@ onBeforeUnmount(() => {
                         <t-icon name="pause-circle" /> {{ t('datasource.pause') }}
                       </t-dropdown-item>
                       <t-dropdown-item
-                        v-else-if="canManageDataSource && ds.status === 'paused'"
+                        v-else-if="canManageDataSource && ds.status === 'paused' && !needsGitAuthorization(ds)"
                         @click="handleResume(ds)"
                       >
                         <t-icon name="play-circle" /> {{ t('datasource.resume') }}
@@ -322,15 +386,26 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <p class="ds-card__subtitle">
-              {{ connectorLabel(ds.type) }} · {{ ds.type === 'git_repo' ? t('datasource.gitRepo.manual') : syncModeLabel(ds.sync_mode) }}
+              {{ connectorLabel(ds.type) }} · {{ ds.type === 'git_repo' ? t(ds.config?.git_sync?.mode === 'automatic' ? 'datasource.gitRepo.automatic' : 'datasource.gitRepo.manual') : syncModeLabel(ds.sync_mode) }}
               <span class="ds-card__sep">·</span>
               <span class="ds-card__status" :class="`ds-card__status--${ds.status}`">
                 <span class="ds-status-dot" aria-hidden="true" />
                 {{ statusLabel(ds.status) }}
               </span>
             </p>
-            <p v-if="ds.type === 'git_repo'" class="ds-card__detail" :title="t('datasource.gitRepo.preview')">
+            <p v-if="ds.type === 'git_repo' && ds.config?.git_sync" class="ds-card__detail ds-card__detail--git">
+              {{ scheduleLabel(ds.config.git_sync.schedule) }}
+              <span v-if="ds.last_sync_result?.pending"> · {{ t('datasource.gitRepo.queued') }}</span>
+              <span v-else-if="ds.last_sync_result?.status === 'checking'"> · {{ t('datasource.gitRepo.checking') }}</span>
+              <span v-else-if="ds.last_sync_result?.status === 'publishing'"> · {{ t('datasource.gitRepo.processing') }}</span>
+              <span v-else-if="ds.last_sync_result?.status === 'failed'"> · {{ t('datasource.gitRepo.taskFailed') }}</span>
+              <br>{{ t('datasource.gitRepo.lastCheck') }} {{ ds.last_sync_result?.checked_at ? new Date(ds.last_sync_result.checked_at).toLocaleString() : '—' }}
+              <br>{{ t('datasource.gitRepo.lastSuccessTime') }} {{ lastSyncFullTime(ds) || '—' }}
+            </p>
+            <p v-else-if="ds.type === 'git_repo'" class="ds-card__detail" :title="t('datasource.gitRepo.preview')">
               {{ t('datasource.gitRepo.preview') }}
+              <br>{{ t('datasource.gitRepo.lastCheck') }} {{ ds.last_sync_result?.checked_at ? new Date(ds.last_sync_result.checked_at).toLocaleString() : '—' }}
+              <br>{{ t('datasource.gitRepo.lastSuccessTime') }} {{ lastSyncFullTime(ds) || '—' }}
             </p>
             <p v-else class="ds-card__detail">
               {{ scheduleLabel(ds.sync_schedule) }}
@@ -353,9 +428,19 @@ onBeforeUnmount(() => {
                 >{{ pill.text }}</span>
               </template>
             </p>
-            <div v-if="ds.error_message" class="ds-card__error">
-              <t-icon name="error-circle-filled" size="14px" />
-              <span>{{ ds.error_message }}</span>
+            <template v-if="ds.type === 'git_repo'">
+              <div v-if="ds.error_message === 'git_retry_pending' && ds.last_sync_result?.retry" class="ds-card__detail">
+                {{ t('datasource.gitRepo.nextRetry') }} ({{ ds.last_sync_result.retry.count }}/3) {{ new Date(ds.last_sync_result.retry.at).toLocaleString() }}
+              </div>
+              <template v-if="gitAvailable">
+                <button v-for="code in gitAlerts(ds)" :key="code" type="button" class="ds-card__error git-alert"
+                  @click.stop="handleGitAlert(ds, code)">
+                  <t-icon name="error-circle-filled" size="14px" /> {{ t(gitAlertLabels[code]) }}
+                </button>
+              </template>
+            </template>
+            <div v-else-if="ds.error_message" class="ds-card__error">
+              <t-icon name="error-circle-filled" size="14px" /> {{ ds.error_message }}
             </div>
           </div>
         </component>
@@ -378,6 +463,7 @@ onBeforeUnmount(() => {
       v-model:visible="editorVisible"
       :kb-id="kbId"
       :data-source="editingDs"
+      :git-session-guard="sessionGuard"
       @refresh="loadList(true)"
       @saved="onEditorSaved"
     />
@@ -388,12 +474,15 @@ onBeforeUnmount(() => {
       :header="`${t('datasource.gitRepo.openPreview')} · ${previewSource?.name || ''}`"
       :footer="false"
       destroy-on-close
-      @close="previewId = ''"
+      @close="previewId = ''; loadList(true)"
     >
       <DataSourceGitPreview
         v-if="previewSource"
         :key="`${previewSource.id}:${previewSource.updated_at}`"
         :source-id="previewSource.id"
+        :policy="previewSource.config?.git_sync"
+        :generated-preview="generatedPreview"
+        :initial-action="initialAction"
       />
     </t-drawer>
 
@@ -406,6 +495,9 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped lang="less">
+.git-alert { padding: 0; background: none; border: none; text-align: start; cursor: pointer; }
+.git-alert:hover { text-decoration: underline; }
+
 @import './datasource-surface.less';
 .ds-settings {
   width: 100%;
@@ -601,6 +693,10 @@ onBeforeUnmount(() => {
     line-height: 1.45;
     color: var(--td-text-color-placeholder);
     min-width: 0;
+  }
+
+  &__detail--git {
+    display: block;
   }
 
   &__sync-result {

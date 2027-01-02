@@ -60,12 +60,17 @@ func lockGitPreviewMember(ctx context.Context, tx *gorm.DB, p *types.GitPreview)
 }
 
 func (r *DataSourceRepository) SaveGitPreview(ctx context.Context, p *types.GitPreview) error {
-	if p.CanDisable() {
+	if len(p.ScopeRemoved) > 0 || p.CanDisable() || p.Automatic && p.Counts[types.GitPendingDisable] > 0 {
 		count, err := gitPublicationCount(r.db.WithContext(ctx), p)
 		if err != nil {
 			return err
 		}
 		p.PublicationCount = count
+	}
+	if p.Automatic {
+		if err := recordGitHistory(r.db.WithContext(ctx), p); err != nil {
+			return err
+		}
 	}
 	payload, err := json.Marshal(p)
 	if err != nil {
@@ -127,6 +132,9 @@ func loadGitPreview(db *gorm.DB, scope *types.GitPreview) (*types.GitPreview, *t
 	if err := db.Where("preview_id=?", p.ID).Take(&task).Error; err != nil {
 		return nil, nil, err
 	}
+	if task.Status == types.GitTaskWaiting {
+		task.Status = "queued"
+	}
 	task.CreatedAt = task.CreatedAt.UTC()
 	return &p, &task, nil
 }
@@ -138,6 +146,14 @@ func (r *DataSourceRepository) ReadGitBindings(ctx context.Context, tenant uint6
 	}
 	if tenant == 0 || kb == "" || ds.TenantID != tenant || ds.KnowledgeBaseID != kb || ds.Type != types.ConnectorTypeGitRepo {
 		return nil, datasource.ErrDataSourceNotFound
+	}
+	return r.ReadGitBranchBindings(ctx, ds)
+}
+
+func (r *DataSourceRepository) ReadGitBranchBindings(ctx context.Context, ds *types.DataSource) ([]types.GitBinding, error) {
+	_, branch, err := gitrepo.BindingScope(ds)
+	if err != nil {
+		return nil, err
 	}
 	db := r.db.WithContext(ctx)
 	bindings, err := gitBindings(db, ds)
@@ -155,10 +171,10 @@ func (r *DataSourceRepository) ReadGitBindings(ctx context.Context, tenant uint6
 		return bindings, nil
 	}
 	rows, err := db.Table("git_publications p").Select("r.knowledge_id,r.ordinal,r.change_data,r.change_digest,t.scope_digest").
-		Joins("JOIN git_publish_results r ON r.knowledge_id=p.knowledge_id AND r.knowledge_id<>'' AND r.intent_id<>'' AND r.external_id=p.external_id AND r.status='completed' AND r.published_sha=p.published_sha").
+		Joins("JOIN git_publish_results r ON r.knowledge_id=p.knowledge_id AND r.knowledge_id<>'' AND (r.intent_id<>'' OR r.reason='renamed') AND r.external_id=p.external_id AND r.status='completed' AND r.published_sha=p.published_sha").
 		Joins("JOIN git_preview_tasks t ON t.id=r.task_id AND t.commit_sha=p.published_sha").
 		Joins("JOIN git_previews v ON v.id=t.preview_id AND v.data_source_id=p.data_source_id AND v.tenant_id=p.tenant_id AND v.knowledge_base_id=p.knowledge_base_id").
-		Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=?", tenant, kb, source).Limit(types.GitPreviewEntryLimit).Rows()
+		Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND p.branch=?", ds.TenantID, ds.KnowledgeBaseID, ds.ID, branch).Limit(types.GitPreviewEntryLimit).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +206,7 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 		return db.Session(&gorm.Session{}).Table(table).Where("tenant_id=? AND knowledge_base_id=?", ds.TenantID, ds.KnowledgeBaseID)
 	}
 	var rows []bindingRow
-	if err := scope("git_bindings").Where("data_source_id=?", ds.ID).Limit(types.GitPreviewEntryLimit + 1).Find(&rows).Error; err != nil {
+	if err := scope("git_bindings").Where("data_source_id=? AND branch=?", ds.ID, branch).Limit(types.GitPreviewEntryLimit + 1).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	if len(rows) > types.GitPreviewEntryLimit {
@@ -249,11 +265,21 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 		bindings = append(bindings, row.GitBinding)
 	}
 	var pubs []gitPublication
-	if err := scope("git_publications").Where("(repo_url=? AND branch=?) OR data_source_id=?", repo, branch, ds.ID).Limit(types.GitPreviewEntryLimit + 1).Find(&pubs).Error; err != nil {
+	if err := scope("git_publications").Where("(repo_url=? OR data_source_id=?) AND branch=?", repo, ds.ID, branch).Limit(types.GitPreviewEntryLimit + 1).Find(&pubs).Error; err != nil {
 		return nil, err
 	}
 	if len(pubs) > types.GitPreviewEntryLimit {
 		return nil, types.ErrGitPreviewInvalid
+	}
+	autoDisabled := map[string]bool{}
+	if slices.ContainsFunc(pubs, func(pub gitPublication) bool { return pub.DisabledTaskID != "" }) {
+		var ids []string
+		if err := db.Session(&gorm.Session{NewDB: true}).Table("git_disable_items d").Joins("JOIN git_publications g ON g.disabled_task_id=d.task_id AND g.knowledge_id=d.knowledge_id AND g.external_id=d.external_id").Where("g.tenant_id=? AND g.knowledge_base_id=? AND g.data_source_id=? AND d.status='disabled' AND d.reason IN ('source_deleted','scope_removed')", ds.TenantID, ds.KnowledgeBaseID, ds.ID).Pluck("d.knowledge_id", &ids).Error; err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			autoDisabled[id] = true
+		}
 	}
 	for _, pub := range pubs {
 		if pub.RepoURL != repo || pub.Branch != branch || pub.ExternalID != gitrepo.ExternalID(repo, branch, pub.Path) {
@@ -271,7 +297,9 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 		if b.DataSourceID != pub.DataSourceID || b.KnowledgeID != pub.KnowledgeID || b.Path != pub.Path {
 			return nil, types.ErrGitPreviewInvalid
 		}
+		b.DisableApprovalPending = pub.DisableApprovalPending
 		b.DisabledTaskID = pub.DisabledTaskID
+		b.AutoDisabled = autoDisabled[b.KnowledgeID]
 		b.SourceURL = pub.SourceURL
 		b.TargetVersion = pub.TargetVersion
 		b.IntentID, b.FileHash, b.PublishedSHA = pub.IntentID, pub.FileHash, pub.PublishedSHA
@@ -286,6 +314,14 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.GitPreview, confirmRemoval bool, validate func(*types.DataSource, []types.GitBinding, types.GitDocuments) error, publish ...bool) (*types.GitPreviewTask, error) {
 	var task *types.GitPreviewTask
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		waiting := false
+		if !p.Automatic && len(publish) == 1 && publish[0] {
+			var err error
+			waiting, err = gitShouldWait(tx, p.DataSourceID, "")
+			if err != nil {
+				return err
+			}
+		}
 		// SQLite 在第一次读取前取得写锁，避免两个读事务同时升级。
 		if tx.Dialector.Name() == "sqlite" {
 			if err := tx.Exec("UPDATE git_previews SET id=id WHERE id=?", p.ID).Error; err != nil {
@@ -320,10 +356,13 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			task = existing
 			return nil
 		}
-		if !reflect.DeepEqual(current, p) || !p.Confirmable || p.ZeroMatches || len(p.Changes) == 0 || validate == nil {
+		if err := authorizeGitPolicy(ctx, tx, &ds, p); err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(current, p) || !p.Confirmable || p.ZeroMatches && !p.Automatic || len(p.Changes) == 0 || validate == nil {
 			return types.ErrGitPreviewInvalid
 		}
-		if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval {
+		if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval && !p.Automatic {
 			return types.ErrGitRemovalRequired
 		}
 		rows, err := gitBindings(tx, &ds)
@@ -363,7 +402,7 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			task.PublicationVersion = p.PublicationVersion
 			task.ScopeDigest = gitScopeDigest(p, task)
 		}
-		if err := tx.Create(task).Error; err != nil {
+		if err := createGitTask(tx, &ds, p, task); err != nil {
 			return err
 		}
 		if task.Status != "queued" {
@@ -375,8 +414,23 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 				previous[b.Path] = b
 			}
 		}
-		if err := restoreGitSelection(ctx, tx, &ds, p, task, previous); err != nil {
+		if p.Automatic || p.Counts[types.GitRenamed] > 0 {
+			if err := authorizeGitActor(ctx, tx, &ds, p, task.APIKeyID); err != nil {
+				return err
+			}
+		}
+		if p.Automatic {
+			if err := authorizeGitVisibility(ctx, tx, &ds, p); err != nil {
+				return err
+			}
+		}
+		if err := trackGitDisableApproval(tx, p, previous); err != nil {
 			return err
+		}
+		if !waiting {
+			if err := restoreGitSelection(ctx, tx, &ds, p, task, previous); err != nil {
+				return err
+			}
 		}
 		results := make([]gitResultRow, len(p.Changes))
 		for i, c := range p.Changes {
@@ -401,6 +455,13 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 				results[i].PathDigest = gitPathDigest(c.Path)
 			}
 			results[i].GitPublishResult = types.GitPublishResult{TaskID: task.ID, Ordinal: i, Status: status, Reason: c.Reason}
+			if waiting && (c.Kind == types.GitRenamed || c.Kind == types.GitRestore) {
+				results[i].Status, results[i].Reason = "queued", gitSelectionPending
+			} else if c.Kind == types.GitRenamed {
+				if err := renameGitDocument(tx, &ds, p, c, previous[c.PreviousPath], &results[i].GitPublishResult); err != nil {
+					return err
+				}
+			}
 			if c.RecoveryTaskID != "" {
 				old, ok := docs.Recoveries[c.Path]
 				if !ok || old.TaskID != c.RecoveryTaskID {
@@ -415,7 +476,7 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			if c.Kind == types.GitUpdated {
 				results[i].PublishedSHA = previous[c.Path].PublishedSHA
 			}
-			if c.Kind == types.GitUnchanged || c.Kind == types.GitRestore || repair {
+			if c.Kind == types.GitUnchanged || c.Kind == types.GitRestore || repair || p.Automatic && c.Kind == types.GitPendingDisable {
 				b := previous[c.Path]
 				results[i].KnowledgeID = b.KnowledgeID
 				results[i].PublishedSHA = b.PublishedSHA
@@ -425,7 +486,13 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 		if err := tx.Table("git_publish_results").CreateInBatches(results, 50).Error; err != nil {
 			return err
 		}
-		return initGitCheckpoint(tx, p, task)
+		if err := initGitCheckpoint(tx, p, task); err != nil {
+			return err
+		}
+		if waiting {
+			return deferGitTask(tx, task)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err

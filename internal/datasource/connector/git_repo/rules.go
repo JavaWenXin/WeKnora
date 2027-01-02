@@ -148,3 +148,13 @@ func unmatched(patterns []pattern, hits []bool) []string {
 	}
 	return missing
 }
+
+func (r *Rules) RemovedFromScope(changes []types.GitChange) []types.GitChange {
+	var removed []types.GitChange
+	for _, c := range changes {
+		if c.Kind == types.GitPendingDisable && !r.Match(c.Path) {
+			removed = append(removed, c)
+		}
+	}
+	return removed
+}

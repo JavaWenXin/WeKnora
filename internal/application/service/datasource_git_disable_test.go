@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -23,9 +22,6 @@ func testGitDisableConfirm(t *testing.T, s *DataSourceService, f *sqliteDataSour
 	require.NoError(t, err)
 	require.True(t, p.CanDisable())
 	require.True(t, p.ZeroMatches)
-	sql, err := os.ReadFile("../../../migrations/sqlite/000065_git_disable.up.sql")
-	require.NoError(t, err)
-	require.NoError(t, db.Exec(string(sql)).Error)
 	paths := []string{"a.md"}
 	invalid := func(ctx context.Context, id string, paths []string) {
 		t.Helper()

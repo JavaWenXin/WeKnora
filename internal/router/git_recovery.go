@@ -22,9 +22,16 @@ func startGitRecovery(ds interfaces.DataSourceService, wg *sync.WaitGroup) conte
 	wg.Go(func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
+		scheduler, _ := ds.(interface{ StartGitSchedules(context.Context) error })
 		for ctx.Err() == nil {
 			if err := recoverer.RecoverGitPublications(ctx); err != nil && ctx.Err() == nil {
 				logger.Warnf(ctx, "Git publication recovery failed: %v", err)
+			} else if scheduler != nil && ctx.Err() == nil {
+				if err := scheduler.StartGitSchedules(ctx); err != nil {
+					logger.Warnf(ctx, "Git scheduler startup failed: %v", err)
+				} else {
+					scheduler = nil
+				}
 			}
 			select {
 			case <-ctx.Done():

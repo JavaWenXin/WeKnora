@@ -37,6 +37,7 @@ func TestGitRepoCredentials(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "git.db")), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&types.DataSource{}, &types.SyncLog{}))
+	installGitHTTPFixture(t, db)
 	repo := repository.NewDataSourceRepository(db)
 	logs := repository.NewSyncLogRepository(db)
 	reg := datasource.NewConnectorRegistry()

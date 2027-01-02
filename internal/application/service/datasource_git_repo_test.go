@@ -410,3 +410,21 @@ func TestGitRepoSnapshotReauthorization(t *testing.T) {
 	require.Error(t, s.WithGitSnapshot(ctx, id, use))
 	require.Equal(t, 1, uses)
 }
+
+func TestGitAutomaticDefaults(t *testing.T) {
+	s, f, _, ctx := gitFixture(t)
+	draft := *f.ds
+	draft.ID = ""
+	draft.Config = types.JSON(`{"type":"git_repo","settings":{"provider":"gitea","repo_url":"https://git.example.org/team/demo.git","branch":"main","snapshot_authorized":true},"git_sync":{"mode":"automatic","include":["docs/"],"authorized_by":"forged"}}`)
+	created, err := s.CreateDataSource(ctx, &draft)
+	require.NoError(t, err)
+	cfg, err := created.ParseConfig()
+	require.NoError(t, err)
+	require.Equal(t, &types.GitSyncPolicy{Mode: "automatic", Include: []string{"docs/"}, Exclude: []string{}, AuthorizedBy: "u", Schedule: "0 */30 * * * *", SyncDeletions: new(true)}, cfg.GitSync)
+	require.Empty(t, created.SyncSchedule)
+	require.False(t, created.SyncDeletions)
+	require.Zero(t, f.scheduler.EntryCount())
+	legacy, err := s.GetDataSource(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.JSONEq(t, string(f.ds.Config), string(legacy.Config))
+}

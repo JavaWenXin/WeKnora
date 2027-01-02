@@ -202,7 +202,7 @@ func (r *DataSourceRepository) ReserveGitRecoveries(ctx context.Context) ([]type
 					return tx.Model(&gitRecovery{}).Where("task_id=? AND (lease_until<=? OR lease_until IS NULL)", t.ID, now).Update("lease_until", now.Add(GitLeaseDuration)).Error
 				}
 			}
-			if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status=? AND generation=?", t.ID, t.Status, t.Generation).Updates(map[string]any{"generation": t.Generation + 1, "status": "queued"})); err != nil {
+			if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status=? AND generation=?", t.ID, t.Status, t.Generation).Updates(map[string]any{"generation": t.Generation + 1, "status": "queued", "finished_at": nil})); err != nil {
 				return err
 			}
 			var row gitRecovery
@@ -211,7 +211,7 @@ func (r *DataSourceRepository) ReserveGitRecoveries(ctx context.Context) ([]type
 				err = restoreGitCheckpoint(tx, t.ID)
 				if errors.Is(err, types.ErrGitPreviewInvalid) {
 					blocked = true
-					if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=?", t.ID).Update("status", "failed")); err != nil {
+					if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=?", t.ID).Updates(gitTaskStatus("failed"))); err != nil {
 						return err
 					}
 					return failGitResults(tx, t.ID, t.Generation+1, "task_invalid", []string{"queued"})
@@ -343,7 +343,7 @@ func verifiedGitPublications(tx *gorm.DB, p *types.GitPreview, visit func(string
 	}
 	err := tx.Table("git_publications gp").Select("gp.path,b.blob_id,gp.file_hash,b.version,t.*,v.user_id,v.config_version,v.binding_version,r.ordinal,r.change_data,r.change_digest").
 		Joins("JOIN git_bindings b ON b.tenant_id=gp.tenant_id AND b.knowledge_base_id=gp.knowledge_base_id AND b.data_source_id=gp.data_source_id AND b.repo_url=gp.repo_url AND b.branch=gp.branch AND b.path=gp.path AND b.knowledge_id=gp.knowledge_id AND b.manually_modified=false").
-		Joins("JOIN git_publish_results r ON r.knowledge_id=gp.knowledge_id AND r.external_id=gp.external_id AND r.intent_id<>'' AND r.status='completed' AND r.published_sha=gp.published_sha").
+		Joins("JOIN git_publish_results r ON r.knowledge_id=gp.knowledge_id AND r.external_id=gp.external_id AND (r.intent_id<>'' OR r.reason='renamed') AND r.status='completed' AND r.published_sha=gp.published_sha").
 		Joins("JOIN git_preview_tasks t ON t.id=r.task_id AND t.commit_sha=gp.published_sha AND t.publication_version=1").
 		Joins("JOIN git_previews v ON v.id=t.preview_id AND v.consumed_at IS NOT NULL AND v.tenant_id=gp.tenant_id AND v.knowledge_base_id=gp.knowledge_base_id AND v.data_source_id=gp.data_source_id").
 		Where("gp.tenant_id=? AND gp.knowledge_base_id=? AND gp.data_source_id=? AND gp.knowledge_id<>'' AND gp.published_sha<>''", p.TenantID, p.KnowledgeBaseID, p.DataSourceID).Limit(types.GitPreviewEntryLimit).Find(&records).Error

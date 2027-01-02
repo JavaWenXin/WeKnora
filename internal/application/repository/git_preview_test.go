@@ -72,6 +72,8 @@ func previewDatabase(t *testing.T, backend string) (*DataSourceRepository, *Data
 	migrate("up")
 	migrate("down")
 	migrate("up")
+	migration = "../../../migrations/" + map[string]string{"sqlite": "sqlite/000067", "postgres": "versioned/000153"}[backend] + "_git_task_history"
+	migrate("up")
 	require.NoError(t, a.db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP,parse_status text DEFAULT 'completed',pending_subtasks_count integer DEFAULT 0,enable_status text DEFAULT 'enabled')`).Error)
 	require.NoError(t, a.db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp,index_status text DEFAULT 'ready',is_enabled boolean DEFAULT true)`).Error)
 	require.NoError(t, a.db.Exec(`CREATE TABLE knowledge_bases(id text PRIMARY KEY,tenant_id bigint,deleted_at timestamp)`).Error)

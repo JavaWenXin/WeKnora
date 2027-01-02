@@ -90,8 +90,21 @@ func (s *DataSourceService) GetGitTask(ctx context.Context, id, preview string, 
 		}
 	}
 	t, err := store.LoadGitTask(ctx, scope)
+	shared := errors.Is(err, datasource.ErrDataSourceNotFound)
+	if shared {
+		history, ok := store.(interface {
+			GitHistoryTask(context.Context, *types.DataSource, string) (*types.GitPreviewTask, error)
+		})
+		if !ok {
+			return nil, err
+		}
+		t, err = history.GitHistoryTask(ctx, ds, preview)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if t.Status == types.GitTaskWaiting {
+		t.Status = "queued"
 	}
 	v := &types.GitTaskView{GitPreviewTask: *t, SHA: t.CommitSHA, Total: t.ChangeCount, Page: page, PageSize: size, Results: []types.GitPublishResult{}}
 	if t.Status == "pending" || page < 1 || size < 1 || size > 100 || page-1 > t.ChangeCount/size {
@@ -105,17 +118,24 @@ func (s *DataSourceService) GetGitTask(ctx context.Context, id, preview string, 
 	if err != nil {
 		return nil, err
 	}
-	v.PreviousFailedPreviewID, err = store.GitTaskPreviewBefore(ctx, scope, t)
-	if err != nil {
-		return nil, err
+	if !shared {
+		v.PreviousFailedPreviewID, err = store.GitTaskPreviewBefore(ctx, scope, t)
+		if err != nil {
+			return nil, err
+		}
+		if t.PublicationVersion != types.GitDisableTaskVersion {
+			store.MarkGitRetries(ctx, ds, t, v.Results)
+		}
 	}
-	if t.PublicationVersion == types.GitDisableTaskVersion {
-		return v, nil
-	}
-	store.MarkGitRetries(ctx, ds, t, v.Results)
 	for i := range v.Results {
 		r := &v.Results[i]
+		if shared {
+			r.Retryable = false
+		}
 
+		if r.Reason == "disable_after_index" && (t.Status == "failed" || t.Status == "partial") {
+			r.Reason = "index_unverified"
+		}
 		r.RetrievalInterrupted = r.Status != "completed" && (r.Reason == "target_missing" || r.Reason == "target_unhealthy" || r.Kind == types.GitConflict && r.RepairTarget() || r.PublishedSHA != "" && (r.IntentID != "" || r.Status == "uncertain"))
 	}
 	return v, nil
@@ -130,6 +150,10 @@ type gitJob struct {
 }
 
 func (s *DataSourceService) dispatchGit(t *types.GitPreviewTask, check bool) {
+	if t.Status == types.GitTaskWaiting {
+		t.Status = "queued"
+		return
+	}
 	_ = s.enqueueGit(gitJob{ID: t.ID, Disable: t.PublicationVersion == types.GitDisableTaskVersion, Check: check, Generation: t.Generation})
 }
 
@@ -164,6 +188,9 @@ func (s *DataSourceService) ProcessGitPublication(ctx context.Context, t *asynq.
 	}
 	p, task, err := store.StartGitTask(ctx, job.ID, from, job.Generation)
 	if err != nil {
+		if gitAccessLost(err) {
+			return store.FinishGitTask(context.WithoutCancel(ctx), job.ID, from, "failed", repository.GitAuthorizationFailed, job.Generation)
+		}
 		if !gitExecutionRejected(err) {
 			return err
 		}
@@ -214,6 +241,9 @@ func (s *DataSourceService) ProcessGitPublication(ctx context.Context, t *asynq.
 		return fail("knowledge_base_invalid")
 	}
 	cp, err := store.LoadGitCheckpoint(granted, p, task)
+	if gitAccessLost(err) {
+		return fail(repository.GitAuthorizationFailed)
+	}
 	if err != nil {
 		if !errors.Is(err, types.ErrGitClaimInvalid) && !errors.Is(err, types.ErrGitPreviewInvalid) {
 			return checkpointFailure(err)
@@ -241,6 +271,9 @@ func (s *DataSourceService) ProcessGitPublication(ctx context.Context, t *asynq.
 			}
 		}
 		if err := s.submitGit(granted, store, p, task, cp, batch); err != nil {
+			if gitAccessLost(err) {
+				return fail(repository.GitAuthorizationFailed)
+			}
 			if errors.Is(err, repository.ErrGitCheckpoint) {
 				return checkpointFailure(err)
 			}
@@ -307,8 +340,8 @@ func (s *DataSourceService) ProcessGitPublication(ctx context.Context, t *asynq.
 					failed = true
 					continue
 				}
-				if errors.Is(err, repository.ErrGitAuthorization) {
-					return fail("task_invalid")
+				if gitAccessLost(err) {
+					return fail(repository.GitAuthorizationFailed)
 				}
 				if errors.Is(err, repository.ErrGitCheckpoint) {
 					return checkpointFailure(err)
@@ -362,6 +395,9 @@ func (s *DataSourceService) ProcessGitPublication(ctx context.Context, t *asynq.
 	if next > cp.NextOrdinal {
 		cp.NextOrdinal = next
 		if err := store.SaveGitCheckpoint(granted, p, task, cp.Cursor()); err != nil {
+			if gitAccessLost(err) {
+				return fail(repository.GitAuthorizationFailed)
+			}
 			return checkpointFailure(err)
 		}
 	}
@@ -418,8 +454,8 @@ func (s *DataSourceService) submitGit(ctx context.Context, store gitExecutorStor
 		if reloadErr != nil {
 			return nil, reloadErr
 		}
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, gitrepo.ErrTransport) {
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		if err != nil {
 			return nil, errors.Join(errGitRead, err)
@@ -475,6 +511,9 @@ func (h *gitPublicationStream) Emit(ctx context.Context, item types.FetchedItem)
 		return h.reparse(ctx, row, item)
 	}
 	claim, err := store.ClaimGitPath(ctx, p, task, c.Path)
+	if gitAccessLost(err) {
+		return err
+	}
 	if err != nil {
 		if errors.Is(err, types.ErrGitProcessing) && row.RepairTarget() {
 			result.Reason = row.GitChange.Reason
@@ -490,6 +529,9 @@ func (h *gitPublicationStream) Emit(ctx context.Context, item types.FetchedItem)
 		return store.SetGitResult(ctx, result, "queued", h.task.Generation)
 	}
 	k, err := h.svc.writeGitDocument(repository.WithGitWrite(ctx, *claim, i), *claim, &item)
+	if gitAccessLost(err) {
+		return err
+	}
 	if err != nil || k == nil {
 		result.Status, result.Reason = "uncertain", "write_unverified"
 		var conflict *types.GitConflictError
@@ -535,6 +577,9 @@ func (s *DataSourceService) writeGitDocument(ctx context.Context, claim types.Gi
 
 func (h *gitPublicationStream) reparse(ctx context.Context, row types.GitPublishResult, item types.FetchedItem) error {
 	_, err := h.svc.knowledgeService.ReparseKnowledge(repository.WithGitReparse(ctx, h.preview, row, item.Metadata["source_url"]), row.KnowledgeID, nil)
+	if gitAccessLost(err) {
+		return err
+	}
 	rows, readErr := h.store.GitResults(ctx, h.task, row.Ordinal, 1)
 	if readErr != nil {
 		return readErr
@@ -559,4 +604,24 @@ func (h *gitPublicationStream) reparse(ctx context.Context, row types.GitPublish
 		row.Status, row.Reason = "uncertain", "completion_unverified"
 	}
 	return h.store.SetGitResult(ctx, row, "queued", h.task.Generation)
+}
+
+func (s *DataSourceService) GitHistory(ctx context.Context, id string, page, size int) (*types.GitHistory, error) {
+	if page < 1 || size < 1 || size > 100 || page > 1_000_000 {
+		return nil, datasource.ErrInvalidConfig
+	}
+	ds, err := s.readGitSource(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if ds.ID != id || ds.Type != types.ConnectorTypeGitRepo {
+		return nil, datasource.ErrDataSourceNotFound
+	}
+	store, ok := s.dsRepo.(interface {
+		GitHistory(context.Context, *types.DataSource, int, int) (*types.GitHistory, error)
+	})
+	if !ok {
+		return nil, errGitBindings
+	}
+	return store.GitHistory(ctx, ds, page, size)
 }

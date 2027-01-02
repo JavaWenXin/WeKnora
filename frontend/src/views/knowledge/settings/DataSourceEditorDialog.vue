@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { gitSyncNotice } from './gitSyncResult'
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { useI18n } from 'vue-i18n'
@@ -7,6 +8,11 @@ import {
   getDataSource,
   updateDataSource,
   triggerSync,
+  syncGitNow,
+  previewGitSettings,
+  configureGitSync,
+  type GitPreview,
+  type GitSyncPolicy,
   validateConnection,
   validateCredentials,
   listResources,
@@ -25,6 +31,7 @@ import { getDatasourceIconUrl } from './datasourceIcons'
 const props = defineProps<{
   kbId: string
   dataSource: DataSource | null
+  gitSessionGuard: () => () => boolean
 }>()
 
 const visible = defineModel<boolean>('visible', { default: false })
@@ -1015,12 +1022,13 @@ function closeDrawerSession() {
 }
 
 onBeforeUnmount(() => {
-  if (form.value.type === 'wecom_drive') closeDrawerSession()
+  if (form.value.type === 'wecom_drive' || isGitRepo.value) closeDrawerSession()
 })
 
 watch(visible, (v) => {
   if (!v) return closeDrawerSession()
   invalidateDrawerSession()
+  resetGitPolicy(props.dataSource?.config?.git_sync)
   // Replacing a bot may temporarily pause an active source while its scope is reset.
   keepWecomPaused = props.dataSource?.type === 'wecom_drive' && props.dataSource.status === 'paused'
   step.value = isEdit.value ? 1 : 0
@@ -1068,6 +1076,7 @@ watch(visible, (v) => {
       conflict_strategy: props.dataSource.conflict_strategy,
       sync_deletions: props.dataSource.sync_deletions,
     }
+    if (isGitRepo.value && gitReauthorization.value) form.value.config.settings.snapshot_authorized = false
     selectedResourceIds.value = form.value.config?.resource_ids || []
     if (form.value.type === 'wecom_drive') {
       form.value.sync_deletions = false
@@ -1160,6 +1169,7 @@ function selectType(def: ConnectorDef) {
   const switchingGit = isGitRepo.value || def.type === 'git_repo'
   form.value.type = def.type
   if (switchingGit) {
+    resetGitPolicy()
     if (def.type === 'git_repo' && tempDsId.value) void discardDraft(tempDsId)
     form.value.config.settings = def.type === 'git_repo'
       ? { provider: 'gitea', repo_url: '', branch: '', snapshot_authorized: false }
@@ -1191,6 +1201,40 @@ function selectType(def: ConnectorDef) {
 }
 
 const isGitRepo = computed(() => form.value.type === 'git_repo')
+const gitSettingsPreview = ref<GitPreview>()
+const gitSettingsConfirmed = ref(false)
+const gitBranchChanged = computed(() => isEdit.value && isGitRepo.value &&
+  props.dataSource?.config?.settings?.branch !== form.value.config.settings.branch)
+const gitAutomatic = ref(false)
+const gitSchedule = ref('0 */30 * * * *')
+const gitDeletions = ref(true)
+const gitInclude = ref('**')
+const gitExclude = ref('')
+const gitReauthorization = computed(() => props.dataSource?.error_message === 'git_authorization_failed')
+const gitRunNow = ref(true)
+function resetGitPolicy(policy?: GitSyncPolicy) {
+  gitSettingsPreview.value = undefined
+  gitSettingsConfirmed.value = false
+  gitAutomatic.value = policy?.mode === 'automatic'
+  gitSchedule.value = policy?.schedule || '0 */30 * * * *'
+  gitDeletions.value = policy?.mode === 'automatic' ? policy.sync_deletions : true
+  gitInclude.value = policy?.include?.join('\n') || '**'
+  gitExclude.value = policy?.exclude?.join('\n') || ''
+  gitRunNow.value = true
+}
+const gitPolicy = computed<GitSyncPolicy>(() => ({
+  mode: gitAutomatic.value ? 'automatic' : 'manual',
+  schedule: gitAutomatic.value ? gitSchedule.value : '',
+  sync_deletions: gitAutomatic.value && gitDeletions.value,
+  include: gitInclude.value.split(/\r?\n/),
+  exclude: gitExclude.value ? gitExclude.value.split(/\r?\n/) : [],
+}))
+const gitScopeChanged = computed(() => {
+  const saved = props.dataSource?.config?.git_sync
+  return isEdit.value && gitAutomatic.value &&
+    (gitInclude.value !== (saved?.include || ['**']).join('\n') || gitExclude.value !== (saved?.exclude || []).join('\n'))
+})
+const gitNeedsPreview = computed(() => gitBranchChanged.value || gitScopeChanged.value)
 const gitBusy = computed(() => isGitRepo.value && (submitting.value || removingCredentials.value))
 const gitReadOnlyConfirmed = ref(false)
 const gitToken = computed(() => isGitRepo.value ? form.value.config.credentials.access_token || '' : '')
@@ -1201,7 +1245,7 @@ watch([
   () => form.value.config.settings.repo_url,
   () => form.value.config.settings.branch,
 ], ([, , url], [, , previousUrl]) => {
-  if (!isGitRepo.value || isEdit.value) return
+  if (!isGitRepo.value || (isEdit.value && !gitBranchChanged.value)) return
   form.value.config.settings.snapshot_authorized = false
   if (url !== previousUrl) {
     delete form.value.config.credentials.access_token
@@ -1212,9 +1256,11 @@ watch([
 let gitRevision = 0
 watch([
   isGitRepo, () => isGitRepo.value && form.value.config.settings,
-  gitToken, gitReadOnlyConfirmed, replaceCredentialsMode, credentialsConfigured,
+  gitToken, gitReadOnlyConfirmed, replaceCredentialsMode, credentialsConfigured, gitPolicy,
 ], () => {
   gitRevision++
+  gitSettingsPreview.value = undefined
+  gitSettingsConfirmed.value = false
   if (!isGitRepo.value) return
   testResult.value = ''
   testErrorMsg.value = ''
@@ -1224,7 +1270,8 @@ function gitCredentials() {
   return gitToken.value ? { access_token: gitToken.value, read_only_confirmed: gitReadOnlyConfirmed.value } : {}
 }
 
-const gitReady = computed(() => {
+const gitInputReady = computed(() => {
+  if (gitAutomatic.value && [...gitPolicy.value.include, ...gitPolicy.value.exclude].some(rule => !rule.trim())) return false
   if (replaceCredentialsMode.value && !gitToken.value) return false
   if (gitToken.value && (!gitToken.value.trim() || gitReadOnlyConfirmed.value !== true)) return false
   const { provider, repo_url, branch, snapshot_authorized } = gitSettings()
@@ -1234,8 +1281,38 @@ const gitReady = computed(() => {
   if (!props.dataSource) return true
   const saved = props.dataSource.config?.settings
   return saved?.snapshot_authorized === true && provider === saved.provider && repo_url === saved.repo_url
-    && branch === saved.branch && (!props.dataSource.knowledge_base_id || props.dataSource.knowledge_base_id === props.kbId)
+    && (!gitNeedsPreview.value || !replaceCredentialsMode.value) && (!props.dataSource.knowledge_base_id || props.dataSource.knowledge_base_id === props.kbId)
 })
+
+const gitReady = computed(() => gitInputReady.value && (!gitNeedsPreview.value ||
+  (gitSettingsPreview.value?.id && ((!gitBranchChanged.value && !gitSettingsPreview.value.scope_removed?.length) || gitSettingsConfirmed.value))))
+
+function gitSyncSettings() {
+  const { branch, snapshot_authorized } = gitSettings()
+  const name = form.value.name.trim()
+  return { branch, snapshot_authorized, policy: gitPolicy.value, preview_id: gitSettingsPreview.value?.id,
+    ...(name !== props.dataSource?.name && { name }) }
+}
+
+async function previewGitSettingsChange() {
+  if (!props.dataSource || !gitInputReady.value || gitBusy.value) return
+  const revision = gitRevision
+  const session = drawerSession
+  const sameUser = props.gitSessionGuard()
+  const current = () => revision === gitRevision && session === drawerSession && sameUser()
+  if (!current()) return
+  submitting.value = true
+  gitSettingsPreview.value = undefined
+  gitSettingsConfirmed.value = false
+  try {
+    const result = await previewGitSettings(props.dataSource.id, gitSyncSettings(), current)
+    if (current()) gitSettingsPreview.value = result
+  } catch {
+    if (current()) MessagePlugin.error(t('datasource.connectionFailed'))
+  } finally {
+    submitting.value = false
+  }
+}
 
 function gitSettings() {
   const { provider, repo_url, branch, snapshot_authorized } = form.value.config.settings
@@ -1775,7 +1852,7 @@ async function commitCredentialsIfNeeded(dsId: string): Promise<boolean> {
   }
 }
 
-async function saveGitRepo() {
+async function saveGitRepo(current: () => boolean) {
   const name = form.value.name.trim()
   if (props.dataSource) {
     const { id, name: savedName } = props.dataSource
@@ -1786,17 +1863,23 @@ async function saveGitRepo() {
       replaceCredentialsMode.value = false
       form.value.config.credentials = {}
     }
-    if (name !== savedName) await updateDataSource(id, { name })
-    return
+    if (!current()) return
+    if (gitReauthorization.value || gitAutomatic.value || props.dataSource.config?.git_sync || gitBranchChanged.value) {
+      const result = await configureGitSync(id, gitSyncSettings(), current)
+      if (result?.reconcile_failed && current()) MessagePlugin.warning(t('datasource.gitRepo.startFailed'))
+    } else if (current() && name !== savedName) await updateDataSource(id, { name })
+    return id
   }
-  await createDataSource({
+  const created = await createDataSource({
     name, type: 'git_repo', knowledge_base_id: props.kbId,
     sync_schedule: '', sync_deletions: false,
     config: {
       type: 'git_repo', settings: gitSettings(),
+      ...(gitAutomatic.value && { git_sync: gitPolicy.value }),
       ...(gitToken.value && { credentials: gitCredentials() }),
     },
   })
+  return (created?.data || created).id
 }
 
 // --- Final submit ---
@@ -1805,9 +1888,28 @@ async function handleSubmit() {
     if (!gitReady.value || !form.value.name.trim() || gitBusy.value || testing.value || pendingRemoveCredentials.value) return
     submitting.value = true
     try {
-      await saveGitRepo()
+      const session = drawerSession
+      const sameUser = props.gitSessionGuard()
+      const current = () => session === drawerSession && sameUser()
+      if (!current()) return
+      const run = !gitReauthorization.value && gitAutomatic.value && gitRunNow.value && !gitNeedsPreview.value
+      const id = await saveGitRepo(current)
+      if (!current()) return
       form.value.config.credentials = {}
-      MessagePlugin.success(t('datasource.gitRepo.saved'))
+      if (run && id) {
+        try {
+          const result = await syncGitNow(id, current)
+          if (!current()) return
+          const notice = gitSyncNotice(result)
+          if (notice) MessagePlugin.info(t(notice))
+          else MessagePlugin.success(t('datasource.gitRepo.started'))
+        } catch (cause) {
+          if (!current()) return
+          const code = (cause as { error?: string })?.error
+          MessagePlugin.warning(t(code === 'git_authorization_failed' ? 'datasource.gitRepo.authFailed' : 'datasource.gitRepo.startFailed'))
+        }
+      } else MessagePlugin.success(t('datasource.gitRepo.saved'))
+      if (!current()) return
       emit('saved')
       visible.value = false
     } catch {
@@ -2022,7 +2124,8 @@ const drawerTitle = computed(() =>
 const drawerDescription = computed(() => stepTitles.value[step.value] ?? '')
 
 const drawerConfirmText = computed(() => {
-  if (isGitRepo.value) return t('datasource.save')
+  if (isGitRepo.value && gitReauthorization.value) return t('datasource.gitRepo.reauthorize')
+  if (isGitRepo.value) return t(gitAutomatic.value && gitRunNow.value ? 'datasource.gitRepo.saveRun' : 'datasource.save')
   if (step.value === 3) {
     return isEdit.value ? t('datasource.save') : t('datasource.createAndSync')
   }
@@ -2233,12 +2336,46 @@ const drawerConfirmText = computed(() => {
         </div>
         <div class="form-item">
           <label class="form-label required">{{ t('datasource.gitRepo.branch') }}</label>
-          <t-input v-model="form.config.settings.branch" :disabled="isEdit" placeholder="main" />
+          <t-input v-model="form.config.settings.branch" :disabled="gitBusy || replaceCredentialsMode" placeholder="main" />
         </div>
-        <t-checkbox v-model="form.config.settings.snapshot_authorized" :disabled="isEdit">
+        <t-checkbox v-model="gitAutomatic" :disabled="gitBusy">{{ t('datasource.gitRepo.automatic') }}</t-checkbox>
+        <template v-if="gitAutomatic">
+          <label class="form-label">{{ t('datasource.gitRepo.include') }}</label>
+          <t-textarea v-model="gitInclude" :disabled="gitBusy" />
+          <label class="form-label">{{ t('datasource.gitRepo.exclude') }}</label>
+          <t-textarea v-model="gitExclude" :disabled="gitBusy" />
+          <p class="form-desc">{{ t('datasource.gitRepo.hint') }}</p>
+          <label class="form-label">{{ t('datasource.syncScheduleLabel') }}</label>
+          <t-select v-model="gitSchedule" :disabled="gitBusy">
+            <t-option v-for="minutes in [5, 15]" :key="minutes" :value="`0 */${minutes} * * * *`" :label="`${minutes} min`" />
+            <t-option v-for="option in schedulePresets" :key="option.value" v-bind="option" />
+          </t-select>
+          <t-checkbox v-model="gitDeletions" :disabled="gitBusy">{{ t('datasource.gitRepo.deletionPolicy') }}</t-checkbox>
+          <p class="form-desc">{{ t('datasource.gitRepo.policyHint') }}</p>
+          <t-checkbox v-if="!gitNeedsPreview && !gitReauthorization" v-model="gitRunNow" :disabled="gitBusy">{{ t('datasource.gitRepo.saveRun') }}</t-checkbox>
+        </template>
+        <p v-if="gitReauthorization" class="form-desc">{{ t('datasource.gitRepo.authFailed') }}</p>
+        <t-checkbox v-model="form.config.settings.snapshot_authorized" :disabled="gitBusy">
           {{ t('datasource.gitRepo.authorize') }}
         </t-checkbox>
-        <p class="form-desc">{{ t('datasource.gitRepo.preview') }}</p>
+        <template v-if="gitNeedsPreview">
+          <p class="form-desc">{{ t(gitBranchChanged ? 'datasource.gitRepo.branchHint' : 'datasource.gitRepo.scopeHint') }}</p>
+          <t-button variant="outline" :disabled="!gitInputReady || gitBusy" @click="previewGitSettingsChange">
+            {{ t('datasource.gitRepo.openPreview') }}
+          </t-button>
+          <div v-if="gitSettingsPreview" class="form-desc">
+            <code>{{ gitSettingsPreview.sha }}</code>
+            <div v-for="(count, kind) in gitSettingsPreview.counts" :key="kind">{{ t(`datasource.gitRepo.${kind}`) }} {{ count }}</div>
+            <template v-if="gitSettingsPreview.scope_removed?.length">
+              <ul style="max-height: 14rem; overflow: auto; overflow-wrap: anywhere">
+                <li v-for="path in gitSettingsPreview.scope_removed" :key="path"><code dir="auto">{{ path }}</code></li>
+              </ul>
+              <t-checkbox v-model="gitSettingsConfirmed" :disabled="gitBusy">{{ t('datasource.gitRepo.confirmScope', { count: gitSettingsPreview.scope_removed.length }) }}</t-checkbox>
+            </template>
+            <t-checkbox v-else-if="gitBranchChanged" v-model="gitSettingsConfirmed" :disabled="gitBusy">{{ t('datasource.gitRepo.confirmBranch') }}</t-checkbox>
+          </div>
+        </template>
+        <p v-else-if="!gitAutomatic" class="form-desc">{{ t('datasource.gitRepo.preview') }}</p>
       </section>
 
       <section v-if="form.type === 'rss'" class="setting-drawer__section">

@@ -113,8 +113,8 @@ async function fixture({
     async putDataSourceCredentials() {},
     async deleteDataSourceCredentials() {},
   }
-  const props = reactive<{ visible: boolean; kbId: string; dataSource: any }>({
-    visible: false, kbId: 'kb-one',
+  const props = reactive<{ visible: boolean; kbId: string; dataSource: any; gitSessionGuard: () => () => boolean }>({
+    visible: false, kbId: 'kb-one', gitSessionGuard: () => () => false,
     // Create mode: no data source row exists yet, so the picker has to create
     // the draft it lists through. Edit-mode cases swap a row in and reopen.
     dataSource: null,

@@ -52,6 +52,7 @@ async function fixture({
 } = {}) {
   const calls: Array<{ method: string; args: any[] }> = []
   const warnings: string[] = []
+  const session = { active: true }
   let storedToken = configured ? 'expired-token' : ''
   const api = {
     async validateCredentials(type: string, credentials: Record<string, unknown>, ...target: unknown[]) {
@@ -85,6 +86,17 @@ async function fixture({
     },
     async deleteDataSource(id: string) {
       calls.push({ method: 'deleteDataSource', args: [id] })
+    },
+    async previewGitSettings(id: string, data: any) {
+      calls.push({ method: 'previewGitSettings', args: [id, JSON.parse(JSON.stringify(data))] })
+      return { id: 'reviewed', sha: 'abc', counts: { added: 2 }, changes: [] }
+    },
+    async configureGitSync(id: string, data: any) {
+      calls.push({ method: 'configureGitSync', args: [id, JSON.parse(JSON.stringify(data))] })
+    },
+    async syncGitNow(id: string) {
+      calls.push({ method: 'syncGitNow', args: [id] })
+      await syncGate
     },
     async triggerSync(id: string) {
       calls.push({ method: 'triggerSync', args: [id] })
@@ -123,7 +135,7 @@ async function fixture({
     } : {}),
   }
   const props = reactive({
-    visible: false, kbId: 'kb-one',
+    visible: false, kbId: 'kb-one', gitSessionGuard: () => () => session.active,
     onRefresh: () => calls.push({ method: 'refresh', args: [] }),
     dataSource: create ? null : dataSource || {
       id: 'source-one', name: 'GitLab', type,
@@ -137,6 +149,7 @@ async function fixture({
   runInNewContext(compiled, {
     exports,
     require(name: string) {
+      if (name === './gitSyncResult') return require('./gitSyncResult')
       if (name === 'vue') return require('vue')
       if (name === 'vue-i18n') return { useI18n: () => ({ t: (key: string) => key }) }
       if (name === 'tdesign-vue-next') return { MessagePlugin: { warning(msg: string) { warnings.push(msg) }, success() {}, error() {} } }
@@ -163,7 +176,7 @@ async function fixture({
     vm.form.config.credentials = { base_url: 'https://gitlab.example.com', access_token: token }
     await nextTick()
   }
-  return { vm, props, calls, warnings, replace, storedToken: () => storedToken, close: () => app.unmount() }
+  return { vm, props, calls, warnings, replace, session, storedToken: () => storedToken, close: () => app.unmount() }
 }
 
 test('rotated GitLab credentials are tested without updating the saved data source', async () => {
@@ -1448,3 +1461,145 @@ for (const action of ['switch to Git', 'reselect GitLab', 'reopen GitLab', 'go b
     } finally { f.close() }
   })
 }
+
+
+test('Git automatic first import uses only the saved source and keeps native cron and deletion off', async () => {
+  const f = await fixture({ create: true })
+  try {
+    f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === 'git_repo'))
+    f.vm.form.name = 'docs'
+    Object.assign(f.vm.form.config.settings, gitSettings)
+    assert.equal(f.vm.gitAutomatic, false)
+    f.vm.gitAutomatic = true
+    f.vm.gitInclude = 'docs/'
+    f.vm.gitExclude = 'docs/drafts/'
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls, [
+      { method: 'createDataSource', args: [{
+        name: 'docs', type: 'git_repo', knowledge_base_id: 'kb-one', sync_schedule: '', sync_deletions: false,
+        config: { type: 'git_repo', settings: gitSettings, git_sync: {
+          mode: 'automatic', schedule: '0 */30 * * * *', sync_deletions: true, include: ['docs/'], exclude: ['docs/drafts/'],
+        } },
+      }] },
+      { method: 'syncGitNow', args: ['source-temp'] },
+    ])
+  } finally { f.close() }
+})
+
+test('Git branch switch requires a fresh preview and explicit consent before saving', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    f.vm.form.name = 'Renamed'
+    f.vm.form.config.settings.branch = 'release'
+    assert.equal(f.vm.form.config.settings.snapshot_authorized, false)
+    f.vm.form.config.settings.snapshot_authorized = true
+    f.vm.gitAutomatic = true
+    f.vm.gitRunNow = false
+    await f.vm.handleDrawerConfirm()
+    assert.equal(f.calls.length, 0)
+    await f.vm.previewGitSettingsChange()
+    await f.vm.handleDrawerConfirm()
+    assert.equal(f.calls.length, 1)
+    f.vm.gitSettingsConfirmed = true
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
+    assert.equal(f.calls[1].args[1].name, 'Renamed')
+    assert.equal(f.calls[1].args[1].preview_id, 'reviewed')
+  } finally { f.close() }
+})
+
+for (const [cause, label] of [
+  [new Error('offline'), 'startFailed'],
+  [{ $httpStatus: 409, error: 'git_authorization_failed' }, 'authFailed'],
+] as const) test(`Git sync failure after creation leaves a saved source and reports ${label}`, async () => {
+  let reject!: () => void
+  const syncGate = new Promise<void>((_, fail) => { reject = () => fail(cause) })
+  const f = await fixture({ create: true, syncGate })
+  try {
+    f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === 'git_repo'))
+    Object.assign(f.vm.form.config.settings, gitSettings)
+    f.vm.gitAutomatic = true
+    const pending = f.vm.handleDrawerConfirm()
+    await flush()
+    await f.vm.handleDrawerConfirm()
+    reject()
+    await pending
+    assert.deepEqual(f.calls.map(c => c.method), ['createDataSource', 'syncGitNow'])
+    assert.deepEqual(f.warnings, [`datasource.gitRepo.${label}`])
+  } finally { f.close() }
+})
+
+test('changing sessions after saving a Git source does not start publication', async () => {
+  const f = await fixture({ create: true })
+  try {
+    f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === 'git_repo'))
+    Object.assign(f.vm.form.config.settings, gitSettings)
+    f.vm.gitAutomatic = true
+    const pending = f.vm.handleDrawerConfirm()
+    f.session.active = false
+    await pending
+    assert.deepEqual(f.calls.map(c => c.method), ['createDataSource'])
+  } finally { f.close() }
+})
+
+test('Git scope edit shows impact before saving and starts one reconciliation', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    f.props.dataSource.config.git_sync = { mode: 'automatic', include: ['docs/'], exclude: [] }
+    f.vm.gitAutomatic = true
+    f.vm.gitInclude = '**'
+    f.vm.form.config.settings.snapshot_authorized = true
+    await f.vm.handleDrawerConfirm()
+    assert.equal(f.calls.length, 0)
+    await f.vm.previewGitSettingsChange()
+    assert.equal(f.vm.gitSettingsPreview.counts.added, 2)
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
+  } finally { f.close() }
+})
+
+test('Git scope removal requires confirmation after listing the impacted paths', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    f.props.dataSource.config.git_sync = { mode: 'automatic', include: ['**'], exclude: [] }
+    f.vm.gitAutomatic = true
+    f.vm.gitInclude = 'docs/'
+    f.vm.form.config.settings.snapshot_authorized = true
+    await f.vm.previewGitSettingsChange()
+    f.vm.gitSettingsPreview.scope_removed = ['old.md']
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings'])
+    f.vm.gitSettingsConfirmed = true
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
+  } finally { f.close() }
+})
+
+test('Git reauthorization saves explicit consent once without issuing another sync', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    f.props.dataSource.error_message = 'git_authorization_failed'
+    f.vm.gitAutomatic = true
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['configureGitSync'])
+  } finally { f.close() }
+})
+
+test('Manual to automatic scope removal requires confirmation after listing the impacted paths', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    delete f.props.dataSource.config.git_sync
+    f.vm.gitAutomatic = true
+    f.vm.gitInclude = 'docs/'
+    f.vm.form.config.settings.snapshot_authorized = true
+    await f.vm.handleDrawerConfirm()
+    assert.equal(f.calls.length, 0)
+    await f.vm.previewGitSettingsChange()
+    f.vm.gitSettingsPreview.scope_removed = ['old.md']
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings'])
+    f.vm.gitSettingsConfirmed = true
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
+  } finally { f.close() }
+})

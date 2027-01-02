@@ -5,8 +5,26 @@ import (
 	"time"
 )
 
+type GitSyncSettings struct {
+	Name               string        `json:"name,omitempty"`
+	PreviewID          string        `json:"preview_id,omitempty"`
+	Branch             string        `json:"branch"`
+	SnapshotAuthorized bool          `json:"snapshot_authorized"`
+	Policy             GitSyncPolicy `json:"policy"`
+}
+
+type GitSyncPolicy struct {
+	Mode          string   `json:"mode"`
+	Schedule      string   `json:"schedule"`
+	SyncDeletions *bool    `json:"sync_deletions"`
+	Include       []string `json:"include"`
+	Exclude       []string `json:"exclude"`
+	AuthorizedBy  string   `json:"authorized_by"`
+}
+
 const GitPreviewEntryLimit = 20000
 
+var ErrGitAuthorizationFailed = errors.New("git_authorization_failed")
 var ErrGitPreviewInvalid = errors.New("git preview is stale or incomplete")
 var ErrGitRemovalRequired = errors.New("pending disable requires explicit confirmation")
 
@@ -68,13 +86,39 @@ type GitTaskView struct {
 	Page     int                `json:"page"`
 	PageSize int                `json:"page_size"`
 }
+
+type GitHistory struct {
+	Tasks  []GitHistoryTask `json:"tasks"`
+	Total  int64            `json:"total"`
+	Alerts []string         `json:"alerts"`
+}
+
+type GitHistoryTask struct {
+	ID            string         `json:"id"`
+	PreviewID     string         `json:"preview_id"`
+	Status        string         `json:"status"`
+	CreatedAt     time.Time      `json:"created_at"`
+	Trigger       string         `json:"trigger"`
+	AuthorizedBy  string         `json:"authorized_by"`
+	SHA           string         `json:"sha"`
+	FromSHA       string         `json:"from_sha"`
+	FinishedAt    *time.Time     `json:"finished_at"`
+	Counts        map[string]int `json:"counts" gorm:"-"`
+	Results       map[string]int `json:"results" gorm:"-"`
+	RewrittenFrom string         `json:"rewritten_from,omitempty"`
+}
+
 type GitPreviewTask struct {
-	CommitSHA          string `json:"-" gorm:"<-:create"`
-	ChangeCount        int    `json:"-" gorm:"<-:create"`
-	PublicationVersion int    `json:"-" gorm:"<-:create"`
-	ScopeDigest        string `json:"-" gorm:"<-:create"`
-	Generation         int    `json:"generation"`
-	APIKeyID           uint64 `json:"-"`
+	TriggerType        string     `json:"-"`
+	AuthorizedBy       string     `json:"-" gorm:"column:authorized_by"`
+	FromSHA            string     `json:"-" gorm:"column:from_sha"`
+	FinishedAt         *time.Time `json:"-" gorm:"column:finished_at"`
+	CommitSHA          string     `json:"-" gorm:"<-:create"`
+	ChangeCount        int        `json:"-" gorm:"<-:create"`
+	PublicationVersion int        `json:"-" gorm:"<-:create"`
+	ScopeDigest        string     `json:"-" gorm:"<-:create"`
+	Generation         int        `json:"generation"`
+	APIKeyID           uint64     `json:"-"`
 
 	ID             string    `json:"id"`
 	PreviewID      string    `json:"preview_id"`
@@ -86,6 +130,7 @@ type GitPreviewTask struct {
 const GitProcessingVersion = "markdown-v1"
 
 const (
+	GitRenamed        = "renamed"
 	GitAdded          = "added"
 	GitUpdated        = "updated"
 	GitRestore        = "restore"
@@ -95,6 +140,7 @@ const (
 	GitSkipped        = "skipped"
 )
 
+var ErrGitReconcileAfterSave = errors.New("git settings saved but reconciliation failed")
 var ErrGitSourceOccupied = errors.New("git source has active bindings or publication intents")
 var ErrGitNativeFailed = errors.New("git native processing failed")
 var ErrGitProcessing = errors.New("git native processing incomplete")
@@ -117,7 +163,7 @@ type GitDocuments struct {
 	ByID          map[string]GitDocument
 }
 type GitDocument struct {
-	Disabled, IndexReady, Rebuildable                               bool
+	Enabled, Disabled, IndexReady, Rebuildable                      bool
 	EditedChunks, ManuallyEdited, Healthy                           bool
 	Channel, PublishedSHA, BlobID, SourceURL, RepoURL, Branch, Path string
 	SourceID, ExternalID, FileHash, FileName                        string
@@ -125,6 +171,8 @@ type GitDocument struct {
 }
 
 type GitBinding struct {
+	DisableApprovalPending                       bool   `json:"disable_approval_pending,omitempty" gorm:"-"`
+	AutoDisabled                                 bool   `json:"auto_disabled,omitempty" gorm:"-"`
 	DisabledTaskID                               string `json:"disabled_task_id,omitempty" gorm:"-"`
 	FingerprintVerified                          bool   `json:"-" gorm:"-"`
 	SourceURL                                    string
@@ -141,6 +189,7 @@ type GitBinding struct {
 }
 
 type GitChange struct {
+	PreviousPath   string `json:"previous_path,omitempty"`
 	RestoreTaskID  string `json:"restore_task_id,omitempty"`
 	RecoveryTaskID string `json:"recovery_task_id,omitempty"`
 	FileHash       string `json:"file_hash,omitempty"`
@@ -153,14 +202,26 @@ type GitChange struct {
 	BindingVersion uint64 `json:"binding_version,omitempty"`
 }
 
+type GitCommit struct {
+	SHA     string   `json:"sha"`
+	Parents []string `json:"parents,omitempty"`
+	Root    bool     `json:"root,omitempty"`
+}
+
 type GitPreview struct {
-	PublicationCount    int64     `json:"publication_count,omitempty"`
-	DisableVersion      int       `json:"disable_version,omitempty"`
-	ExecutionGeneration int       `json:"-" gorm:"-"`
-	PublicationVersion  int       `json:"publication_version,omitempty"`
-	CreateSeparate      []string  `json:"create_separate,omitempty"`
-	ID                  string    `json:"id"`
-	ExpiresAt           time.Time `json:"expires_at"`
+	ScopeRemoved        []string    `json:"scope_removed,omitempty"`
+	Guarded             bool        `json:"guarded,omitempty"`
+	BranchScope         string      `json:"branch_scope,omitempty"`
+	History             []GitCommit `json:"history,omitempty"`
+	RewrittenFrom       string      `json:"rewritten_from,omitempty"`
+	Automatic           bool        `json:"automatic,omitempty"`
+	PublicationCount    int64       `json:"publication_count,omitempty"`
+	DisableVersion      int         `json:"disable_version,omitempty"`
+	ExecutionGeneration int         `json:"-" gorm:"-"`
+	PublicationVersion  int         `json:"publication_version,omitempty"`
+	CreateSeparate      []string    `json:"create_separate,omitempty"`
+	ID                  string      `json:"id"`
+	ExpiresAt           time.Time   `json:"expires_at"`
 
 	TenantID         uint64         `json:"-"`
 	UserID           string         `json:"-"`

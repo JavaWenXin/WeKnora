@@ -22,10 +22,12 @@ import (
 type recoveryCache struct {
 	*previewCache
 	readErr error
+	commits []string
 	reads   []map[string]string
 }
 
 func (c *recoveryCache) ReadConfirmed(ctx context.Context, tenant uint64, id string, load func(context.Context) (*types.DataSourceConfig, error), sha string, selected map[string]string, limit int64) (map[string][]byte, error) {
+	c.commits = append(c.commits, sha)
 	c.reads = append(c.reads, selected)
 	if _, err := load(ctx); err != nil {
 		return nil, err
@@ -60,10 +62,13 @@ func TestGitRecoverySelection(t *testing.T) {
 			switch scenario {
 			case "read_timeout":
 				cache.readErr = context.DeadlineExceeded
-				require.ErrorIs(t, s.ProcessGitPublication(ctx, <-q), context.DeadlineExceeded)
-				var queued int64
-				require.NoError(t, f.db.Table("git_publish_results").Where("status='queued'").Count(&queued).Error)
-				require.EqualValues(t, 101, queued)
+				require.NoError(t, s.ProcessGitPublication(ctx, <-q))
+				view, err := s.GetGitTask(ctx, f.ds.ID, p.ID, 1, 1)
+				require.NoError(t, err)
+				require.Equal(t, "submission_failed", view.Results[0].Reason)
+				ds, err := s.GetDataSource(ctx, f.ds.ID)
+				require.NoError(t, err)
+				require.Equal(t, "git_retry_pending", ds.ErrorMessage)
 				return
 			case "lost_sha":
 				cache.readErr = datasource.ErrGitPreviewRequired
@@ -242,4 +247,44 @@ func TestGitLeaseHeartbeat(t *testing.T) {
 		require.Equal(t, int32(2), r.calls.Load())
 		require.ErrorIs(t, ctx.Err(), context.Canceled)
 	})
+}
+
+func TestGitPartialTransportRetry(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	c.entries = append(c.entries, gitrepo.Entry{Path: "b.md", BlobID: previewBlob, FileHash: strings.Repeat("b", 32)}, gitrepo.Entry{Path: "c.md", BlobID: previewBlob, FileHash: strings.Repeat("c", 32)})
+	task, err := s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.NoError(t, f.db.Exec("UPDATE git_publish_results SET status='completed' WHERE ordinal=0").Error)
+	cache := &recoveryCache{previewCache: c.previewCache, readErr: gitrepo.ErrTransport}
+	s.gitCache = cache
+	for i := 0; i <= 3; i++ {
+		require.Len(t, q, 1)
+		job := <-q
+		require.NoError(t, s.ProcessGitPublication(t.Context(), job))
+		view, err := s.GetGitTask(ctx, f.ds.ID, task.PreviewID, 1, 10)
+		require.NoError(t, err)
+		require.Equal(t, "partial", view.Status)
+		require.Equal(t, "completed", view.Results[0].Status)
+		require.Equal(t, previewBlob, cache.commits[i])
+		require.Equal(t, map[string]string{"b.md": previewBlob, "c.md": previewBlob}, cache.reads[i])
+		ds, err := s.GetDataSource(ctx, f.ds.ID)
+		require.NoError(t, err)
+		if i == 3 {
+			require.Equal(t, "git_retry_exhausted", ds.ErrorMessage)
+			require.True(t, view.Results[1].Retryable)
+			break
+		}
+		var state types.GitCheckState
+		require.NoError(t, json.Unmarshal(ds.LastSyncResult, &state))
+		require.NotNil(t, state.Retry)
+		due := state.Retry.At
+		require.WithinDuration(t, time.Now().Add([]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}[i]), due, 5*time.Second)
+		restarted := *s
+		require.NoError(t, restarted.CheckGitSchedules(t.Context(), due.Add(-time.Second)))
+		require.Empty(t, q)
+		require.NoError(t, restarted.CheckGitSchedules(t.Context(), due))
+		require.NoError(t, restarted.CheckGitSchedules(t.Context(), due))
+		require.Len(t, q, 1)
+		require.NoError(t, s.ProcessGitPublication(t.Context(), job))
+	}
 }

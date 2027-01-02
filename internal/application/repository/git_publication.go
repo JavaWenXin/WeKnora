@@ -18,6 +18,7 @@ import (
 )
 
 type gitPublication struct {
+	DisableApprovalPending                                           bool   `gorm:"<-:update"`
 	DisabledTaskID                                                   string `gorm:"<-:update"`
 	SourceURL                                                        string
 	TargetVersion                                                    string
@@ -39,7 +40,12 @@ func (r *DataSourceRepository) ReadGitDocuments(ctx context.Context, ds *types.D
 	return gitPreviewDocuments(ctx, r.db.WithContext(ctx), ds, bindings)
 }
 
-func gitDocuments(db *gorm.DB, tenant uint64, kb string) (types.GitDocuments, error) {
+func preserveGitTags(ds *types.DataSource) bool {
+	var cfg types.DataSourceConfig
+	return json.Unmarshal(ds.Config, &cfg) == nil && cfg.GitSync != nil && cfg.GitSync.Mode == "automatic"
+}
+
+func gitDocuments(db *gorm.DB, tenant uint64, kb string, preserveTags bool) (types.GitDocuments, error) {
 	docs := types.GitDocuments{Names: map[string]bool{}, Hashes: map[string]bool{}, External: map[string][]string{}, ByID: map[string]types.GitDocument{}}
 	const chunks = `SELECT 1 FROM chunks c WHERE c.tenant_id=knowledges.tenant_id
  AND c.knowledge_base_id=knowledges.knowledge_base_id AND c.knowledge_id=knowledges.id
@@ -52,7 +58,7 @@ func gitDocuments(db *gorm.DB, tenant uint64, kb string) (types.GitDocuments, er
  THEN NOT EXISTS (`+chunks+` AND (c.is_enabled IS NOT TRUE OR c.index_status='processing')) ELSE false END AS rebuildable,
  EXISTS (`+chunks+` AND c.content_revision>0) AS edited_chunks,
  EXISTS (SELECT 1 FROM git_publish_results r WHERE r.knowledge_id=knowledges.id
- AND r.knowledge_id<>'' AND r.intent_id<>'' AND (r.tags_manually_edited OR r.chunks_manually_edited)) AS manually_edited`, types.ConnectorTypeGitRepo, types.ParseStatusCompleted).Where("tenant_id=? AND knowledge_base_id=? AND deleted_at IS NULL", tenant, kb).Rows()
+ AND r.knowledge_id<>'' AND r.intent_id<>'' AND ((r.tags_manually_edited AND NOT ?) OR r.chunks_manually_edited)) AS manually_edited`, types.ConnectorTypeGitRepo, types.ParseStatusCompleted, preserveTags).Where("tenant_id=? AND knowledge_base_id=? AND deleted_at IS NULL", tenant, kb).Rows()
 	if err != nil {
 		return docs, err
 	}
@@ -89,7 +95,7 @@ func gitDocuments(db *gorm.DB, tenant uint64, kb string) (types.GitDocuments, er
 		}
 		docs.ByID[k.ID] = types.GitDocument{
 			SourceID: m.Source, ExternalID: m.External, FileName: k.FileName, FileHash: k.FileHash, UpdatedAt: k.UpdatedAt,
-			EditedChunks: k.EditedChunks, ManuallyEdited: k.ManuallyEdited, Healthy: k.Healthy && k.EnableStatus == "enabled", Disabled: k.EnableStatus == "disabled", IndexReady: k.Healthy, Rebuildable: k.Rebuildable, Channel: k.Channel,
+			EditedChunks: k.EditedChunks, ManuallyEdited: k.ManuallyEdited, Healthy: k.Healthy && k.EnableStatus == "enabled", Enabled: k.EnableStatus == "enabled", Disabled: k.EnableStatus == "disabled", IndexReady: k.Healthy, Rebuildable: k.Rebuildable, Channel: k.Channel,
 			PublishedSHA: m.PublishedSHA, BlobID: m.BlobID, SourceURL: m.SourceURL, RepoURL: m.RepoURL, Branch: m.Branch, Path: m.Path,
 		}
 		if m.External != "" {
@@ -194,7 +200,7 @@ func (r *DataSourceRepository) ClaimGitPath(ctx context.Context, scope *types.Gi
 			}
 		}
 		candidates := tx.Where("file_name=? OR file_hash=? OR id=? OR CAST(metadata AS TEXT) LIKE ?", path.Base(c.Path), c.FileHash, b.KnowledgeID, "%"+external+"%")
-		docs, err := gitDocuments(candidates, ds.TenantID, ds.KnowledgeBaseID)
+		docs, err := gitDocuments(candidates, ds.TenantID, ds.KnowledgeBaseID, preserveGitTags(ds))
 		if err != nil {
 			return err
 		}
@@ -220,7 +226,7 @@ func (r *DataSourceRepository) ClaimGitPath(ctx context.Context, scope *types.Gi
 			if reason != "target_missing" && docs.ByID[target].FileHash == "" {
 				return &types.GitConflictError{Reason: "manually_modified"}
 			}
-			if err := checkGitManualEdits(tx, b.KnowledgeID); err != nil {
+			if err := checkGitManualEdits(tx, b.KnowledgeID, preserveGitTags(ds)); err != nil {
 				return err
 			}
 		}
@@ -315,7 +321,7 @@ func (r *DataSourceRepository) finishGitPath(ctx context.Context, c types.GitCla
 					return err
 				}
 			}
-			if err := verifyGitProcessing(tx, pub, knowledgeID); err != nil {
+			if err := verifyGitProcessing(tx, pub, knowledgeID, preserveGitTags(ds)); err != nil {
 				if !errors.Is(err, types.ErrGitNativeFailed) {
 					return err
 				}
@@ -344,6 +350,9 @@ func (r *DataSourceRepository) finishGitPath(ctx context.Context, c types.GitCla
 			}
 			if err := saveGitBinding(tx, ds, pub, knowledgeID, values); err != nil {
 				return err
+			}
+			if pub.DisableApprovalPending {
+				values["disable_approval_pending"] = false
 			}
 			values["knowledge_id"], values["file_hash"], values["published_sha"] = knowledgeID, pub.IntentHash, pub.IntentSHA
 		}
@@ -392,10 +401,31 @@ func authorizeGitTask(ctx context.Context, tx *gorm.DB, ds *types.DataSource, ta
 	if p.PublicationVersion != 1 {
 		return nil, types.ErrGitClaimInvalid
 	}
+	if err := authorizeGitPolicy(ctx, tx, ds, p); err != nil {
+		return nil, err
+	}
 	if err := authorizeGitActor(ctx, tx, ds, p, task.APIKeyID); err != nil {
 		return nil, err
 	}
 	return &gitAuthorization{p, task}, nil
+}
+
+const GitAuthorizationFailed = "git_authorization_failed"
+
+func authorizeGitPolicy(ctx context.Context, tx *gorm.DB, ds *types.DataSource, p *types.GitPreview) error {
+	if ds.ErrorMessage == GitAuthorizationFailed {
+		return errors.Join(ErrGitAuthorization, types.ErrGitClaimInvalid)
+	}
+	cfg, err := ds.ParseConfig()
+	if err != nil || cfg == nil {
+		return types.ErrGitClaimInvalid
+	}
+	if cfg.GitSync == nil || cfg.GitSync.AuthorizedBy == p.UserID {
+		return nil
+	}
+	owner := *p
+	owner.UserID = cfg.GitSync.AuthorizedBy
+	return authorizeGitActor(ctx, tx, ds, &owner, 0)
 }
 
 func authorizeGitActor(ctx context.Context, tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, keyID uint64) error {

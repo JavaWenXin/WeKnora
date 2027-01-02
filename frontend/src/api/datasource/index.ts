@@ -15,6 +15,7 @@ export interface DataSource {
   conflict_strategy: 'overwrite' | 'skip'
   sync_deletions: boolean
   last_sync_at: string | null
+  git_alerts?: string[]
   last_sync_result: any
   error_message: string
   // Single-field "credentials" map from the main response — DataSource
@@ -162,9 +163,10 @@ export function resolveResourceAncestors(id: string, resourceIds: string[]) {
   return post(`/api/v1/datasource/${id}/resource-ancestors`, { resource_ids: resourceIds }, { timeout: 120000 })
 }
 
-export type GitChangeKind = 'added' | 'updated' | 'restore' | 'unchanged' | 'pending_disable' | 'conflict' | 'skipped'
+export type GitChangeKind = 'renamed' | 'added' | 'updated' | 'restore' | 'unchanged' | 'pending_disable' | 'conflict' | 'skipped'
 
 export interface GitChange {
+  previous_path?: string
   path: string
   kind: GitChangeKind
   reason?: string
@@ -176,6 +178,8 @@ export interface GitChange {
 }
 
 export interface GitPreview {
+  guarded?: boolean
+  scope_removed?: string[]
   id: string
   expires_at: string
   rules_digest: string
@@ -202,6 +206,25 @@ export interface GitPreviewTask {
   created_at: string
 }
 
+export interface GitHistory {
+  tasks: Array<Pick<GitPreviewTask, 'id' | 'preview_id' | 'status' | 'created_at'> & {
+    trigger: string
+    authorized_by: string
+    from_sha: string
+    sha: string
+    finished_at: string | null
+    rewritten_from?: string
+    results: Record<string, number>
+    counts: Record<string, number>
+  }>
+  total: number
+  alerts: string[]
+}
+
+export function getGitHistory(id: string, page: number): Promise<GitHistory> {
+  return get<GitHistory>(`/api/v1/datasource/${encodeURIComponent(id)}/git/tasks?page=${page}&page_size=10`)
+}
+
 export interface GitTaskResult extends GitChange {
   ordinal: number
   retryable: boolean
@@ -223,9 +246,9 @@ export interface GitTaskView extends GitPreviewTask {
   results: GitTaskResult[]
 }
 
-export function disableGit(id: string, previewID: string, paths: string[], isSessionCurrent: () => boolean): Promise<GitPreviewTask> {
+export function disableGit(id: string, previewID: string, paths: string[] | 'all_guarded', isSessionCurrent: () => boolean): Promise<GitPreviewTask> {
   return post<GitPreviewTask>(`${gitPreviewsPath(id)}/${encodeURIComponent(previewID)}/disable`,
-    { paths }, { timeout: 120000, isSessionCurrent })
+    paths === 'all_guarded' ? { all_guarded: true } : { paths }, { timeout: 120000, isSessionCurrent })
 }
 
 export function retryGitTask(id: string, previewID: string, ordinal: number, generation: number, isSessionCurrent: () => boolean): Promise<GitPreviewTask> {
@@ -242,6 +265,39 @@ export function getGitTask(id: string, previewID: string, page: number): Promise
 
 function gitPreviewsPath(id: string) {
   return `/api/v1/datasource/${encodeURIComponent(id)}/git/previews`
+}
+
+export interface GitSyncPolicy {
+  mode: 'automatic' | 'manual'
+  schedule: string
+  sync_deletions: boolean
+  include: string[]
+  exclude: string[]
+  authorized_by?: string
+}
+
+interface GitSyncSettings {
+  name?: string
+  branch: string
+  snapshot_authorized: boolean
+  policy: GitSyncPolicy
+  preview_id?: string
+}
+
+export function configureGitSync(id: string, settings: GitSyncSettings, isSessionCurrent: () => boolean) {
+  return put(`/api/v1/datasource/${encodeURIComponent(id)}/git/sync-settings`, settings, { timeout: 360000, isSessionCurrent })
+}
+
+export function previewGitSettings(id: string, settings: GitSyncSettings, isSessionCurrent: () => boolean) {
+  return post<GitPreview>(`/api/v1/datasource/${encodeURIComponent(id)}/git/sync-settings/preview`, settings, { timeout: 120000, isSessionCurrent })
+}
+
+export function reconcileGit(id: string, isSessionCurrent: () => boolean) {
+  return post<GitPreviewTask | GitPreview>(`/api/v1/datasource/${encodeURIComponent(id)}/git/reconcile`, {}, { timeout: 240000, isSessionCurrent })
+}
+
+export function syncGitNow(id: string, isSessionCurrent: () => boolean) {
+  return post<GitPreviewTask | { status: 'preview' | 'unchanged'; preview_id: string }>(`/api/v1/datasource/${encodeURIComponent(id)}/git/sync`, {}, { timeout: 240000, isSessionCurrent })
 }
 
 export function previewGit(id: string, include: string[], exclude: string[], createSeparate: string[] | undefined, isSessionCurrent: () => boolean): Promise<GitPreview> {

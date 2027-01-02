@@ -62,6 +62,8 @@ def g07_inputs(args):
     docs = {x['doc_key']: x for x in files}
     require(len(files) == len(docs) == len({x['path'] for x in files}) == 16 and
             len({x['commit'] for x in files}) == 1, '清单重复或缺失')
+    origin = targets.get('fixture_origin', 'https://corpus.test')
+    require(origin in ('https://corpus.test', 'https://127.0.0.1:19443'), '合成仓地址无效')
     for target in (a, b):
         kb = target['kb']
         require(str(UUID(kb)) == kb and kb != '00000000-0000-0000-0000-000000000000', '非法库 ID')
@@ -70,7 +72,7 @@ def g07_inputs(args):
         for doc in mapped:
             entry = docs[doc['key']]
             if target is b:
-                link = f"https://corpus.test/test/corpus/src/commit/{entry['commit']}/{entry['path']}"
+                link = f"{origin}/test/corpus/src/commit/{entry['commit']}/{entry['path']}"
                 require(entry['repo'] == 'corpus' and doc['source_url'] == link and doc['source_id']
                         and doc['external_id'], 'Git 来源不完整')
             else:

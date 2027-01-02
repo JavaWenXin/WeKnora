@@ -25,7 +25,7 @@ function preview(id: string) {
 }
 
 
-function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { admin: boolean; userId?: string; tenantId?: string }) {
+function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { admin: boolean; userId?: string; tenantId?: string }, previewProps: Record<string, unknown> = {}) {
   const exports: any = {}
   const storage = new Map([
     ['weknora_token', 'active'], ['weknora_user', JSON.stringify({ id: settings?.userId ?? 'u' })],
@@ -33,15 +33,17 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
     ['weknora_memberships', JSON.stringify([{ tenant_id: settings?.tenantId ?? 1, role: 'admin' }])],
   ])
   const activeUser = ref(settings?.userId ?? 'u')
-  const window = new EventTarget()
+  const window = Object.assign(new EventTarget(), { setTimeout, clearTimeout })
   function changeStorage(key: string | null, value: string | null, notify = true) {
     if (!key) storage.clear()
     else if (value === null) storage.delete(key)
     else storage.set(key, value)
     if (notify) window.dispatchEvent(Object.assign(new Event('storage'), { key, newValue: value }))
   }
+  const errors: string[] = []
   const dependencies: Record<string, unknown> = {
     vue: createRequire(import.meta.url)('vue'),
+    './gitSyncResult': createRequire(import.meta.url)('./gitSyncResult'),
     'vue-i18n': { useI18n: () => ({ t: (key: string) => key }) },
     '@/api/datasource': { getLatestGitTask: async () => { throw { $httpStatus: 404 } }, ...api },
     '@/stores/auth': { useAuthStore: () => ({
@@ -53,7 +55,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
     '@/utils/assistantDataChange': { useAssistantDataChange: () => {} },
     '@/utils/cronHumanize': { humanizeCron: () => '', relativeTime: () => '' },
     '@/composables/useConnectorLabel': { useConnectorLabel: () => ({ connectorLabel: String }) },
-    'tdesign-vue-next': { MessagePlugin: { info: () => {} } },
+    'tdesign-vue-next': { MessagePlugin: { info: () => {}, error: (message: string) => errors.push(message) } },
   }
   const globals = {
     TextEncoder, atob, require: (key: string) => key.endsWith('.vue') ? key : dependencies[key],
@@ -78,7 +80,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
     remove(el) { el.parent.children.splice(el.parent.children.indexOf(el), 1) },
   })
   const source = ref('s')
-  const app = renderer.createApp({ render: () => h(exports.default, settings ? { kbId: source.value } : { sourceId: source.value }) })
+  const app = renderer.createApp({ render: () => h(exports.default, settings ? { kbId: source.value } : { sourceId: source.value, ...previewProps }) })
   for (const tag of ['t-button', 't-textarea', 't-checkbox', 't-pagination', 't-tag', 't-alert', 't-loading', 't-icon',
     't-dropdown-menu', 't-dropdown-item', 't-popconfirm', 't-tooltip', 't-drawer', 't-empty']) {
     app.component(tag, (props, { slots }) => h(tag, props, slots.default?.()))
@@ -93,7 +95,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
   const click = (index = 0) => control('t-button', index).onClick()
   const button = (key: string) => flatten(root).find(el => el.tag === 't-button' &&
     flatten(el).some(child => child.text === `datasource.gitRepo.${key}`))?.props
-  return { activeUser, button, changeStorage, source, control, edit, click, text: () => flatten(root).map(el => el.text).join(' ') }
+  return { errors, activeUser, button, changeStorage, source, control, edit, click, text: () => flatten(root).map(el => el.text).join(' ') }
 }
 
 test('edited rules invalidate the earlier request even when it finishes last', async t => {
@@ -183,7 +185,7 @@ test('pending disable requires separate consent, guards duplicate clicks and sho
   await nextTick()
   assert.match(ui.text(), /task-1/)
   assert.match(ui.text(), /pendingTask/)
-  assert.equal(ui.control('t-button', 1), undefined)
+  assert.equal(ui.control('t-button', 1), ui.button('reconcile'))
   assert.deepEqual(calls, [['s', 'p', true, true]])
 })
 
@@ -259,7 +261,7 @@ for (const admin of [true, false]) {
     }, { admin })
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(ui.text().includes('datasource.gitRepo.openPreview'), admin)
-    assert.doesNotMatch(ui.text(), /datasource.syncNow/)
+    assert.equal(ui.text().includes('datasource.syncNow'), admin)
     if (admin) {
       ui.control('t-dropdown-item', 1).onClick()
       await nextTick()
@@ -371,7 +373,7 @@ test('only a manual name conflict allows separate creation and requires a new ex
   await ui.click()
   await nextTick()
   assert.match(ui.text(), /createSeparate/)
-  assert.equal(ui.control('t-button', 3), undefined)
+  assert.equal(ui.control('t-button', 3), ui.button('reconcile'))
   await ui.click(1)
   await nextTick()
   assert.deepEqual(JSON.parse(JSON.stringify(previews[1])), ['s', ['**'], [], ['a.md']])
@@ -1087,4 +1089,196 @@ test('offers recovery for a verified interrupted submission', async t => {
   ] }) })
   await flush()
   assert.match(ui.text(), /retryFile/)
+})
+
+test('automatic Git sources run the saved scope and open the publication task', async t => {
+  const sync = t.mock.fn(async () => ({ id: 'task' }))
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'active', knowledge_base_id: 's',
+      config: { git_sync: { mode: 'automatic', schedule: '0 */30 * * * *', include: ['docs/'] } } }],
+    syncGitNow: sync,
+  }, { admin: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.match(ui.text(), /datasource.syncNow/)
+  await ui.control('t-dropdown-item', 2).onClick()
+  await nextTick()
+  assert.equal(sync.mock.callCount(), 1)
+  assert.equal(ui.control('./DataSourceGitPreview.vue')['source-id'], 'git')
+})
+
+test('paused Git source shows independent check and publication times and queued work', async t => {
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'paused', knowledge_base_id: 's',
+      config: { git_sync: { mode: 'automatic', schedule: '0 */5 * * * *' } },
+      last_sync_at: '2027-01-01T00:00:00Z', last_sync_result: { checked_at: '2027-01-02T00:00:00Z', pending: true } }],
+  }, { admin: true })
+  await flush()
+  assert.match(ui.text(), /datasource.status.paused/)
+  assert.match(ui.text(), /gitRepo.lastCheck/)
+  assert.match(ui.text(), /gitRepo.lastSuccessTime/)
+  assert.match(ui.text(), /gitRepo.queued/)
+  assert.ok(ui.text().includes(new Date('2027-01-01T00:00:00Z').toLocaleString()))
+  assert.ok(ui.text().includes(new Date('2027-01-02T00:00:00Z').toLocaleString()))
+})
+
+test('manual Git sync opens the generated preview without confirming publication', async t => {
+  const sync = t.mock.fn(async () => ({ status: 'preview', preview_id: 'new' }))
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'paused', knowledge_base_id: 's' }],
+    syncGitNow: sync,
+  }, { admin: true })
+  await flush()
+  await ui.control('t-dropdown-item', 2).onClick()
+  await nextTick()
+  assert.equal(sync.mock.callCount(), 1)
+  assert.equal(ui.control('./DataSourceGitPreview.vue')['generated-preview'], 'new')
+})
+
+test('unchanged automatic Git check leaves the latest publication drawer closed', async t => {
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'active', knowledge_base_id: 's',
+      config: { git_sync: { mode: 'automatic', schedule: '0 */15 * * * *' } } }],
+    syncGitNow: async () => ({ status: 'unchanged' }),
+  }, { admin: true })
+  await flush()
+  await ui.control('t-dropdown-item', 2).onClick()
+  await nextTick()
+  assert.equal(ui.control('./DataSourceGitPreview.vue'), undefined)
+})
+
+test('manual reconciliation displays the complete snapshot without publishing', async t => {
+  const ui = mount(t, { reconcileGit: async () => ({ ...preview('full'), include: ['**'], exclude: [] }) })
+  await ui.button('reconcile').onClick()
+  await nextTick()
+  assert.match(ui.text(), /sha-full/)
+})
+
+test('guard approval covers the entire snapshot across pages', async t => {
+  const writes: unknown[] = []
+  const ui = mount(t, { previewGit: () => ({ ...candidates(1), guarded: true }),
+    disableGit: (_s: string, _p: string, selection: unknown) => { writes.push(selection); return {id:'task',preview_id:'p',status:'pending'} },
+  })
+  ui.edit('**')
+  await ui.click()
+  await nextTick()
+  assert.match(ui.text(), /approval_required/)
+  ui.button('reviewDisable').onClick()
+  await nextTick()
+  await ui.button('confirmDisable').onClick()
+  assert.deepEqual(writes, ['all_guarded'])
+})
+
+test('Git sync reports lost authorization and refreshes the reauthorization action', async t => {
+  const ds = { id: 'git', name: 'Docs', type: 'git_repo', status: 'active', knowledge_base_id: 's' }
+  let paused = false
+  const ui = mount(t, {
+    listDataSources: () => [paused ? { ...ds, status: 'paused', error_message: 'git_authorization_failed' } : ds],
+    syncGitNow: async () => {
+      paused = true
+      throw { $httpStatus: 409, error: 'git_authorization_failed' }
+    },
+  }, { admin: true })
+  await flush()
+  await ui.control('t-dropdown-item', 2).onClick()
+  await nextTick()
+  assert.deepEqual(ui.errors, ['datasource.gitRepo.authFailed'])
+  assert.match(ui.text(), /gitRepo.reauthorize/)
+})
+
+test('Git reconciliation distinguishes lost authorization from a stale preview', async t => {
+  const ui = mount(t, { reconcileGit: async () => { throw { $httpStatus: 409, error: 'git_authorization_failed' } } })
+  await ui.button('reconcile').onClick()
+  await nextTick()
+  assert.match(ui.text(), /gitRepo.authFailed/)
+})
+
+test('Git authorization pause replaces sync and resume with reauthorization', async t => {
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'paused', knowledge_base_id: 's',
+      error_message: 'git_authorization_failed' }],
+  }, { admin: true })
+  await flush()
+  assert.match(ui.text(), /gitRepo.reauthorize/)
+  assert.doesNotMatch(ui.text(), /datasource.syncNow|datasource.resume/)
+  await ui.control('t-dropdown-item', 0).onClick()
+  await nextTick()
+  assert.equal(ui.control('./DataSourceEditorDialog.vue')['data-source'].id, 'git')
+})
+
+test('Git retry shows its due time and keeps the last successful sync visible', async t => {
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'active', knowledge_base_id: 's',
+      last_sync_at: '2027-01-01T00:00:00Z', error_message: 'git_retry_pending',
+      last_sync_result: { retry: { at: '2027-01-02T01:00:00Z', count: 2 } } }],
+  }, { admin: true })
+  await flush()
+  assert.match(ui.text(), /gitRepo.nextRetry/)
+  assert.ok(ui.text().includes(new Date('2027-01-02T01:00:00Z').toLocaleString()))
+  assert.ok(ui.text().includes(new Date('2027-01-01T00:00:00Z').toLocaleString()))
+})
+
+test('Git history opens the selected publication and retries only its verified file generation', async t => {
+  const retry = t.mock.fn(() => taskPage('queued'))
+  const ui = mount(t, {
+    getGitHistory: () => ({ total: 1, alerts: [], tasks: [{ ...taskPage('partial'),
+      created_at: '2027-01-01T00:00:00Z', finished_at: '2027-01-01T00:00:04Z',
+      authorized_by: 'admin-u', trigger: 'system', from_sha: 'before-sha', counts: { updated: 2 }, results: { failed: 1, completed: 1 } }] }),
+    getGitTask: () => retryView(), retryGitTask: retry,
+  })
+  await flush()
+  await ui.button('history').onClick()
+  await flush()
+  assert.match(ui.text(), /admin-u/)
+  assert.match(ui.text(), /before-sha.*current-sha/)
+  assert.match(ui.text(), /updated 2/)
+  assert.match(ui.text(), /taskFailed 1/)
+  await ui.button('viewTask').onClick()
+  await flush()
+  assert.match(ui.text(), /failed.md/)
+  await ui.button('retryFile').onClick()
+  assert.deepEqual([...retry.mock.calls[0].arguments].slice(0, 4), ['s', 'p', 57, 8])
+})
+
+test('Git source merges duplicate warnings and opens a fresh guarded review', async t => {
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', type: 'git_repo', knowledge_base_id: 's', status: 'active',
+      git_alerts: ['approval_required', 'approval_required', 'conflict'], config: { git_sync: { mode: 'automatic', include: ['**'] } } }],
+  }, { admin: true })
+  await flush()
+  assert.equal(ui.text().match(/gitRepo.approval_required/g)?.length, 1)
+  assert.match(ui.text(), /gitRepo.conflict/)
+  await ui.control('button').onClick({ stopPropagation() {} })
+  await nextTick()
+  assert.equal(ui.control('./DataSourceGitPreview.vue')['initial-action'], 'approval_required')
+})
+
+test('approval action reloads the saved scope without consuming a historical preview', async t => {
+  const writes = t.mock.fn()
+  const read = t.mock.fn(() => ({ ...candidates(1), guarded: true }))
+  const ui = mount(t, { previewGit: read, disableGit: writes }, undefined, {
+    initialAction: 'approval_required', policy: { include: ['docs/**'], exclude: ['docs/tmp/**'] },
+  })
+  await flush()
+  assert.equal(JSON.stringify(read.mock.calls[0].arguments.slice(0, 3)), '["s",["docs/**"],["docs/tmp/**"]]')
+  assert.match(ui.text(), /approval_required/)
+  assert.equal(writes.mock.callCount(), 0)
+})
+
+test('a late history page cannot expose results after sign-out', async t => {
+  const pending = deferred<unknown>()
+  const ui = mount(t, { getGitHistory: () => pending.promise }, undefined, { initialAction: 'history' })
+  ui.changeStorage('weknora_token', null)
+  pending.resolve({ tasks: [{ ...taskPage('completed'), authorized_by: 'private-user' }], total: 1 })
+  await flush()
+  assert.doesNotMatch(ui.text(), /private-user|current-sha/)
+})
+
+test('empty reconciliation does not load a previous task', async t => {
+  const latest = t.mock.fn(async () => { throw { $httpStatus: 404 } })
+  const ui = mount(t, { getLatestGitTask: latest, reconcileGit: async () => ({ status: 'unchanged', preview_id: '' }) })
+  await flush()
+  const before = latest.mock.callCount()
+  await ui.button('reconcile').onClick()
+  await flush()
+  assert.equal(latest.mock.callCount(), before)
 })

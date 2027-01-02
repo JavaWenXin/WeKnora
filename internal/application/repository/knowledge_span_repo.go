@@ -177,11 +177,13 @@ func (r *knowledgeSpanRepository) CreateRoot(
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		w, publishing := ctx.Value(gitWriteKey{}).(gitWrite)
 		var resume *gitAuthorization
+		var preserveTags bool
 		if publishing {
 			ds, err := lockGitPublication(tx, w.TenantID, w.KnowledgeBaseID, w.DataSourceID)
 			if err != nil {
 				return err
 			}
+			preserveTags = preserveGitTags(ds)
 			auth, err := authorizeGitPublication(ctx, tx, ds, w.TaskID)
 			if err != nil {
 				return err
@@ -235,11 +237,11 @@ func (r *knowledgeSpanRepository) CreateRoot(
 					if row.decode(resume.task.ScopeDigest) != nil {
 						return types.ErrGitClaimInvalid
 					}
-					if err := verifyUnstartedGit(tx, resume, row.GitPublishResult, expected); err != nil {
+					if err := verifyUnstartedGit(tx, resume, row.GitPublishResult, expected, preserveTags); err != nil {
 						return err
 					}
 				}
-				if err := checkGitDocumentEdits(tx, &current); err != nil {
+				if err := checkGitDocumentEdits(tx, &current, preserveTags); err != nil {
 					return err
 				}
 				if err := lockGitChunks(tx, w.TenantID, w.KnowledgeBaseID, current.ID, false); err != nil {

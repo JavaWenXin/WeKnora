@@ -2,9 +2,14 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/datasource"
+	"github.com/Tencent/WeKnora/internal/datasource/connector/rss"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/stretchr/testify/require"
 )
@@ -56,6 +61,45 @@ func TestDataSourceCreateRejectsInvalidSchedule(t *testing.T) {
 	_, err = svc.GetDataSource(context.Background(), ds.ID)
 	require.Error(t, err)
 	require.Equal(t, 1, f.scheduler.EntryCount())
+}
+
+func TestNonGitSourceKeepsCreationDefaults(t *testing.T) {
+	t.Setenv("SSRF_WHITELIST", "127.0.0.1")
+	var requests atomic.Int32
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/rss+xml")
+		fmt.Fprint(w, `<rss version="2.0"><channel><title>Fixture</title><description>Test</description><link>https://example.invalid/</link></channel></rss>`)
+	}))
+	defer feed.Close()
+
+	f := newSQLiteDataSourceDeleteFixture(t)
+	registry := datasource.NewConnectorRegistry()
+	require.NoError(t, registry.Register(rss.NewConnector()))
+	svc := &DataSourceService{
+		dsRepo: f.dsRepo, scheduler: f.scheduler, connectorRegistry: registry,
+		kbService: &processSyncKBService{kb: &types.KnowledgeBase{ID: f.ds.KnowledgeBaseID, TenantID: f.ds.TenantID}},
+	}
+	entries := f.scheduler.EntryCount()
+	created, err := svc.CreateDataSource(t.Context(), &types.DataSource{
+		TenantID: f.ds.TenantID, KnowledgeBaseID: f.ds.KnowledgeBaseID,
+		Name: "non-git", Type: types.ConnectorTypeRSS,
+		Config: types.JSON(fmt.Sprintf(`{"type":"rss","settings":{"feed_urls":%q}}`, feed.URL)),
+	})
+	require.NoError(t, err)
+	require.Positive(t, requests.Load())
+	saved, err := svc.GetDataSource(t.Context(), created.ID)
+	require.NoError(t, err)
+	for _, source := range []*types.DataSource{created, saved} {
+		require.Equal(t, "incremental", source.SyncMode)
+		require.Equal(t, "active", source.Status)
+		require.Equal(t, "overwrite", source.ConflictStrategy)
+		require.Equal(t, 30, source.SyncLogRetentionDays)
+		require.False(t, source.SyncDeletions)
+		require.Empty(t, source.SyncSchedule)
+		require.NotContains(t, string(source.Config), `"git_sync"`)
+	}
+	require.Equal(t, entries, f.scheduler.EntryCount())
 }
 
 func TestDataSourceScheduleLifecycle(t *testing.T) {
