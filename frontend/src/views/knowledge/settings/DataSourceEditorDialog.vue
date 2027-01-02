@@ -1902,8 +1902,10 @@ async function handleSubmit() {
           if (result?.status === 'unchanged') MessagePlugin.info(t('datasource.gitRepo.noChanges'))
           else if (result?.status === 'queued' && !result.id) MessagePlugin.info(t('datasource.gitRepo.queued'))
           else MessagePlugin.success(t('datasource.gitRepo.started'))
-        } catch {
-          if (current()) MessagePlugin.warning(t('datasource.gitRepo.startFailed'))
+        } catch (cause) {
+          if (!current()) return
+          const code = (cause as { error?: string })?.error
+          MessagePlugin.warning(t(code === 'git_authorization_failed' ? 'datasource.gitRepo.authFailed' : 'datasource.gitRepo.startFailed'))
         }
       } else MessagePlugin.success(t('datasource.gitRepo.saved'))
       if (!current()) return

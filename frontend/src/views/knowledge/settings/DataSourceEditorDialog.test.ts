@@ -1507,9 +1507,12 @@ test('Git branch switch requires a fresh preview and explicit consent before sav
   } finally { f.close() }
 })
 
-test('Git sync failure after creation leaves a saved source for retry', async () => {
+for (const [cause, label] of [
+  [new Error('offline'), 'startFailed'],
+  [{ $httpStatus: 409, error: 'git_authorization_failed' }, 'authFailed'],
+] as const) test(`Git sync failure after creation leaves a saved source and reports ${label}`, async () => {
   let reject!: () => void
-  const syncGate = new Promise<void>((_, fail) => { reject = () => fail(new Error('offline')) })
+  const syncGate = new Promise<void>((_, fail) => { reject = () => fail(cause) })
   const f = await fixture({ create: true, syncGate })
   try {
     f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === 'git_repo'))
@@ -1521,7 +1524,7 @@ test('Git sync failure after creation leaves a saved source for retry', async ()
     reject()
     await pending
     assert.deepEqual(f.calls.map(c => c.method), ['createDataSource', 'syncGitNow'])
-    assert.deepEqual(f.warnings, ['datasource.gitRepo.startFailed'])
+    assert.deepEqual(f.warnings, [`datasource.gitRepo.${label}`])
   } finally { f.close() }
 })
 

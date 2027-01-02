@@ -40,6 +40,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
     else storage.set(key, value)
     if (notify) window.dispatchEvent(Object.assign(new Event('storage'), { key, newValue: value }))
   }
+  const errors: string[] = []
   const dependencies: Record<string, unknown> = {
     vue: createRequire(import.meta.url)('vue'),
     'vue-i18n': { useI18n: () => ({ t: (key: string) => key }) },
@@ -53,7 +54,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
     '@/utils/assistantDataChange': { useAssistantDataChange: () => {} },
     '@/utils/cronHumanize': { humanizeCron: () => '', relativeTime: () => '' },
     '@/composables/useConnectorLabel': { useConnectorLabel: () => ({ connectorLabel: String }) },
-    'tdesign-vue-next': { MessagePlugin: { info: () => {} } },
+    'tdesign-vue-next': { MessagePlugin: { info: () => {}, error: (message: string) => errors.push(message) } },
   }
   const globals = {
     TextEncoder, atob, require: (key: string) => key.endsWith('.vue') ? key : dependencies[key],
@@ -93,7 +94,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
   const click = (index = 0) => control('t-button', index).onClick()
   const button = (key: string) => flatten(root).find(el => el.tag === 't-button' &&
     flatten(el).some(child => child.text === `datasource.gitRepo.${key}`))?.props
-  return { activeUser, button, changeStorage, source, control, edit, click, text: () => flatten(root).map(el => el.text).join(' ') }
+  return { errors, activeUser, button, changeStorage, source, control, edit, click, text: () => flatten(root).map(el => el.text).join(' ') }
 }
 
 test('edited rules invalidate the earlier request even when it finishes last', async t => {
@@ -1164,6 +1165,30 @@ test('guard approval covers the entire snapshot across pages', async t => {
   await nextTick()
   await ui.button('confirmDisable').onClick()
   assert.deepEqual(writes, ['all_guarded'])
+})
+
+test('Git sync reports lost authorization and refreshes the reauthorization action', async t => {
+  const ds = { id: 'git', name: 'Docs', type: 'git_repo', status: 'active', knowledge_base_id: 's' }
+  let paused = false
+  const ui = mount(t, {
+    listDataSources: () => [paused ? { ...ds, status: 'paused', error_message: 'git_authorization_failed' } : ds],
+    syncGitNow: async () => {
+      paused = true
+      throw { $httpStatus: 409, error: 'git_authorization_failed' }
+    },
+  }, { admin: true })
+  await flush()
+  await ui.control('t-dropdown-item', 2).onClick()
+  await nextTick()
+  assert.deepEqual(ui.errors, ['datasource.gitRepo.authFailed'])
+  assert.match(ui.text(), /gitRepo.reauthorize/)
+})
+
+test('Git reconciliation distinguishes lost authorization from a stale preview', async t => {
+  const ui = mount(t, { reconcileGit: async () => { throw { $httpStatus: 409, error: 'git_authorization_failed' } } })
+  await ui.button('reconcile').onClick()
+  await nextTick()
+  assert.match(ui.text(), /gitRepo.authFailed/)
 })
 
 test('Git authorization pause replaces sync and resume with reauthorization', async t => {
