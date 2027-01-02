@@ -100,6 +100,9 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 		if ds.ID != "" || json.Unmarshal(ds.Config, &cfg) != nil {
 			return nil, datasource.ErrInvalidConfig
 		}
+		if err := prepareGitPolicy(ctx, &cfg); err != nil {
+			return nil, err
+		}
 		ds.Config, err = encodeGitConfig(ds.Name, &cfg)
 		if err != nil {
 			return nil, err

@@ -168,6 +168,10 @@ func validateGitBindings(rows []types.GitBinding) ([]types.GitBinding, error) {
 }
 
 func (s *DataSourceService) computeGitPreview(ctx context.Context, id string, include, exclude []string, separate ...string) (*types.GitPreview, error) {
+	return s.computeGitSourcePreview(ctx, id, include, exclude, separate, nil)
+}
+
+func (s *DataSourceService) computeGitSourcePreview(ctx context.Context, id string, include, exclude, separate []string, change *gitSettingsChange) (*types.GitPreview, error) {
 	in, out, rules, err := previewRules(include, exclude)
 	if err != nil {
 		return nil, err
@@ -189,6 +193,23 @@ func (s *DataSourceService) computeGitPreview(ctx context.Context, id string, in
 		cfg, err := source.load(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if change != nil {
+			if gitrepo.ConfigVersion(source.current, limit) != gitrepo.ConfigVersion(change.original, limit) {
+				return nil, types.ErrGitPreviewInvalid
+			}
+			source.current = change.updated
+			cfg = change.config
+			rows, err := reader.ReadGitBranchBindings(ctx, source.current)
+			if err != nil {
+				return nil, err
+			}
+			previous, err = validateGitBindings(rows)
+			if err != nil {
+				return nil, err
+			}
+			rules.SetPublishedBindings(id, previous)
+			return cfg, nil
 		}
 		previous, err = loadGitManifestBindings(ctx, reader, source.current, rules)
 		if err != nil {
@@ -297,6 +318,10 @@ func (s *DataSourceService) PreviewGit(ctx context.Context, id string, include, 
 	if err != nil {
 		return nil, err
 	}
+	return s.saveGitPreview(ctx, p)
+}
+
+func (s *DataSourceService) saveGitPreview(ctx context.Context, p *types.GitPreview) (*types.GitPreview, error) {
 	p.ID = uuid.NewString()
 	p.ExpiresAt = time.Now().UTC().Add(15 * time.Minute).Truncate(time.Microsecond)
 	store, ok := s.dsRepo.(interfaces.GitPreviewRepository)

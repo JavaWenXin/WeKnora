@@ -4,10 +4,10 @@ import { useI18n } from 'vue-i18n'
 import { useGitSession } from './useGitSession'
 import {
   confirmGit, disableGit, getGitPreview, getGitTask, getLatestGitTask, previewGit, retryGitTask,
-  type GitChange, type GitPreview, type GitPreviewTask, type GitTaskResult, type GitTaskView,
+  type GitSyncPolicy, type GitChange, type GitPreview, type GitPreviewTask, type GitTaskResult, type GitTaskView,
 } from '@/api/datasource'
 
-const props = defineProps<{ sourceId: string }>()
+const props = defineProps<{ sourceId: string; policy?: GitSyncPolicy }>()
 const { t } = useI18n()
 const { available, identity, checkSession, sessionGuard } = useGitSession()
 const include = ref('')
@@ -111,7 +111,11 @@ function clearSource() {
 }
 watch([() => props.sourceId, identity, available], ([id, , allowed]) => {
   clearSource()
-  if (id && allowed) loadTask(1)
+  if (id && allowed) {
+    include.value = props.policy?.include?.join('\n') || ''
+    exclude.value = props.policy?.exclude?.join('\n') || ''
+    loadTask(1)
+  }
 }, { flush: 'sync', immediate: true })
 onBeforeUnmount(clearSource)
 

@@ -96,6 +96,9 @@ func TestGitPreviewHTTP(t *testing.T) {
 	r := newDataSourceTestRouter(h)
 	base := "/datasource/:id/git/previews"
 	r.POST(base, h.PreviewGit)
+	r.POST("/datasource/:id/git/sync", h.SyncGitNow)
+	r.PUT("/datasource/:id/git/sync-settings", h.ConfigureGitSync)
+	r.POST("/datasource/:id/git/sync-settings/preview", h.PreviewGitSettings)
 	r.GET(base+"/:previewID", h.GetGitPreview)
 	r.POST(base+"/:previewID/confirm", h.ConfirmGit)
 	r.POST(base+"/:previewID/disable", h.DisableGit)
@@ -116,6 +119,20 @@ func TestGitPreviewHTTP(t *testing.T) {
 		return w.Body.String()
 	}
 	call("POST", "/sync", "{}", 400)
+	call("POST", "/git/sync", `{"confirm_removal":true}`, 400)
+	call("POST", "/git/sync", `{}`, 400)
+	policy := `{"branch":"main","snapshot_authorized":true,"policy":{"mode":"automatic","include":["**"],"sync_deletions":false}}`
+	caller.Role = types.TenantRoleViewer
+	call("PUT", "/git/sync-settings", policy, 404)
+	call("POST", "/git/sync", `{}`, 404)
+	caller.Role = types.TenantRoleAdmin
+	call("PUT", "/git/sync-settings", `{"branch":"main","policy":{"mode":"automatic","include":["**"]}}`, 400)
+	call("PUT", "/git/sync-settings", `{"branch":"main","snapshot_authorized":true,"policy":{"mode":"automatic","include":["**"],"schedule":"* * * * * *"}}`, 400)
+	require.Contains(t, call("PUT", "/git/sync-settings", policy, 200), `"sync_deletions":false`)
+	call("PUT", "/git/sync-settings", `{"repo_url":"https://example.org/b.git","branch":"main","snapshot_authorized":true,"policy":{"mode":"manual"}}`, 400)
+	branch := strings.Replace(policy, "main", "release", 1)
+	call("PUT", "/git/sync-settings", branch, 409)
+	require.Contains(t, call("POST", "/git/sync-settings/preview", branch, 200), `"confirmable":false`)
 	call("POST", "/git/previews?page_size=101", "{}", 400)
 	call("POST", "/git/previews", `{"include":["**"],"user_id":"u"}`, 400)
 	call("POST", "/git/previews", `{"include":[]}`, 400)
@@ -154,9 +171,11 @@ func TestGitPreviewHTTP(t *testing.T) {
 	call("POST", "/git/previews", `{"include":["**"],"create_separate":["b.md"]}`, 400)
 	require.Contains(t, call("GET", path+"/task", "", 200), `"status":"pending"`)
 	call("GET", "/git/tasks/latest", "", 404)
-	var fresh types.GitPreview
-	require.NoError(t, json.Unmarshal([]byte(call("POST", "/git/previews", `{"include":["**"]}`, 200)), &fresh))
-	require.Contains(t, call("POST", "/git/previews/"+fresh.ID+"/confirm", `{"confirm_publish":true}`, 200), `"status":"queued"`)
+	var automatic types.GitPreviewTask
+	require.NoError(t, json.Unmarshal([]byte(call("POST", "/git/sync", `{}`, 202)), &automatic))
+	require.Equal(t, "queued", automatic.Status)
+	require.NotEmpty(t, automatic.PreviewID)
+
 	var latest types.GitTaskView
 	require.NoError(t, json.Unmarshal([]byte(call("GET", "/git/tasks/latest?page=2&page_size=1", "", 200)), &latest))
 	require.Equal(t, "queued", latest.Status)
@@ -186,17 +205,17 @@ func TestGitPreviewHTTP(t *testing.T) {
 	caller.UserID = "other"
 	other := confirmNext()
 	require.NotContains(t, call("GET", "/git/tasks/latest", "", 200), "previous_failed_preview_id")
-	call("GET", "/git/previews/"+fresh.ID+"/task", "", 404)
+	call("GET", "/git/previews/"+automatic.PreviewID+"/task", "", 404)
 	caller.UserID = "u"
 	for range 2 {
 		next := confirmNext()
 		data := call("GET", "/git/tasks/latest", "", 200)
 		require.Contains(t, data, `"preview_id":"`+next+`"`)
-		require.Contains(t, data, `"previous_failed_preview_id":"`+fresh.ID+`"`)
+		require.Contains(t, data, `"previous_failed_preview_id":"`+automatic.PreviewID+`"`)
 		require.NotContains(t, data, other)
 	}
-	require.Contains(t, call("GET", "/git/previews/"+fresh.ID+"/task?page=2&page_size=1", "", 200), `"retryable":true`)
-	retryPath := "/git/previews/" + fresh.ID + "/task/retry"
+	require.Contains(t, call("GET", "/git/previews/"+automatic.PreviewID+"/task?page=2&page_size=1", "", 200), `"retryable":true`)
+	retryPath := "/git/previews/" + automatic.PreviewID + "/task/retry"
 	retryBody := `{"ordinal":1,"generation":1}`
 	caller.UserID = "other"
 	call("POST", retryPath, retryBody, 409)

@@ -39,7 +39,7 @@ func validateGitConfig(name string, cfg *types.DataSourceConfig) error {
 	}
 	token, _ := cfg.Credentials["access_token"].(string)
 	if len(cfg.Credentials) > 0 && (len(cfg.Credentials) != 1 || strings.TrimSpace(token) == "" ||
-		strings.HasPrefix(token, utils.EncPrefix) || strings.Contains(name, token)) {
+		strings.HasPrefix(token, utils.EncPrefix) || strings.Contains(name, token) || gitRulesContainToken(cfg.GitSync, token)) {
 		return datasource.ErrInvalidConfig
 	}
 	for _, key := range []string{"provider", "repo_url", "branch"} {

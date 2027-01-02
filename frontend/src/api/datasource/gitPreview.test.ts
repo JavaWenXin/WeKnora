@@ -38,7 +38,7 @@ test('Git preview keeps separate creation, publication consent and task pages sc
 })
 
 
-for (const action of ['retry', 'disable', 'confirm', 'preview']) {
+for (const action of ['retry', 'disable', 'confirm', 'preview', 'sync', 'branch', 'configure']) {
   test(`Git ${action} rejects stale requests before token refresh and before replay`, async () => {
     const compile = (file: string) => ts.transpileModule(readFileSync(new URL(file, import.meta.url), 'utf8'), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -47,6 +47,7 @@ for (const action of ['retry', 'disable', 'confirm', 'preview']) {
     let active = true, refreshed = 0, replayed = 0
     const instance = Object.assign(() => { replayed++ }, {
       interceptors: { request: { use(fn: any) { send = fn } }, response: { use(_: any, fn: any) { reject = fn } } },
+      put(url: string, _: unknown, options: object) { config = { url, headers: {}, ...options } },
       post(url: string, _: unknown, options: object) { config = { url, headers: {}, ...options } },
     })
     const requests = {}, api: Record<string, any> = {}
@@ -59,6 +60,9 @@ for (const action of ['retry', 'disable', 'confirm', 'preview']) {
       localStorage: { getItem: () => null } })
     runInNewContext(compile('./index.ts'), { exports: api, require: () => requests })
     const current = () => active
+    if (action === 'sync') api.syncGitNow('s', current)
+    if (action === 'branch') api.previewGitSettings('s', {}, current)
+    if (action === 'configure') api.configureGitSync('s', {}, current)
     if (action === 'retry') api.retryGitTask('s', 'p', 0, 4, current)
     if (action === 'disable') api.disableGit('s', 'p', ['old.md'], current)
     if (action === 'confirm') api.confirmGit('s', 'p', false, true, current)

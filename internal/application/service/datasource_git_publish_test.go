@@ -88,7 +88,7 @@ func (r gitChunkKB) GetKnowledgeBaseByID(context.Context, string) (*types.Knowle
 }
 
 func TestGitPublishQueue(t *testing.T) {
-	for _, scenario := range []string{"disable_confirm", "disable_reselected", "disable_revoked", "disable_retry", "disable_rebuild", "disable_restore_failed", "disable_restore", "disable_changed", "disable_rename_failed", "third_generation", "third_paused", "third_mixed", "third_mixed_failed", "third_mixed_queries", "third_queries", "third_limit", "second_engine", "second_no_history", "second_multi", "second_busy", "second_key", "second_write_key", "second_unstarted", "second_root_key", "second_chain", "second_chain_revoke", "second_completion", "repreview_update", "repreview_update_changed", "retry_snapshot", "retry_enqueue", "retry_busy", "retry_busy_after", "retry_repreview", "retry_repreview_changed", "retry_repreview_edit", "retry_repreview_revoked", "target_snapshot", "target_moved", "target_changed", "target_modified_binding", "target_busy", "retry_update", "retry_edit", "retry_role", "retry_stale", "retry_edited_after", "edit_before_root", "subtask_stalled", "key_before_root", "index_stalled", "claim_transient", "recover_manual", "recover_long", "recover_queue", "recover_claim", "recover_transient", "recover_unstarted", "recover_legacy", "recover_tampered", "recover_submitted", "recover_processing", "recover_late", "recover_missing", "recover_done", "recover_revoked", "target_missing", "target_unhealthy", "delete_rollback", "question_auto", "question_regenerate_preview", "delete_all_preview", "delete_preview", "question_preview", "delete_write", "question_write", "question_complete", "clear_preview", "copy_preview", "copy_claim", "copy_write", "bounded", "success", "disabled", "disabled_write", "moved", "description", "auto_summary", "quota", "filename", "storage", "save_unknown", "tag", "tag_write", "auto_before", "auto_after", "auto_rollback", "auto_mixed", "auto_clear_write", "storage_update", "revoked", "empty", "edited", "version", "owner", "late", "failed", "updated", "unchanged", "cross_repo", "key_wait", "key_revoked", "key_valid", "key_scoped", "index_pending", "missing_index"} {
+	for _, scenario := range []string{"disable_confirm", "disable_reselected", "disable_revoked", "disable_retry", "disable_rebuild", "disable_restore_failed", "disable_restore", "disable_changed", "disable_rename_failed", "third_generation", "third_paused", "third_mixed", "third_mixed_failed", "third_mixed_queries", "third_queries", "third_limit", "second_engine", "second_no_history", "second_multi", "second_busy", "second_key", "second_write_key", "second_unstarted", "second_root_key", "second_chain", "second_chain_revoke", "second_completion", "repreview_update", "repreview_update_changed", "retry_snapshot", "retry_enqueue", "retry_busy", "retry_busy_after", "retry_repreview", "retry_repreview_changed", "retry_repreview_edit", "retry_repreview_revoked", "target_snapshot", "target_moved", "target_changed", "target_modified_binding", "target_busy", "retry_update", "retry_edit", "retry_role", "retry_stale", "retry_edited_after", "edit_before_root", "subtask_stalled", "key_before_root", "index_stalled", "claim_transient", "recover_manual", "recover_long", "recover_queue", "recover_claim", "recover_transient", "recover_unstarted", "recover_legacy", "recover_tampered", "recover_submitted", "recover_processing", "recover_late", "recover_missing", "recover_done", "recover_revoked", "target_missing", "target_unhealthy", "delete_rollback", "question_auto", "question_regenerate_preview", "delete_all_preview", "delete_preview", "question_preview", "delete_write", "question_write", "question_complete", "clear_preview", "copy_preview", "copy_claim", "copy_write", "bounded", "success", "disabled", "disabled_write", "moved", "description", "auto_summary", "quota", "filename", "storage", "save_unknown", "tag", "tag_write", "auto_before", "auto_after", "auto_rollback", "auto_mixed", "auto_clear_write", "storage_update", "revoked", "empty", "edited", "version", "owner", "late", "failed", "updated", "automatic", "unchanged", "cross_repo", "key_wait", "key_revoked", "key_valid", "key_scoped", "index_pending", "missing_index"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, ctx := memberPreviewFixture(t)
 			db := f.db
@@ -147,13 +147,25 @@ func TestGitPublishQueue(t *testing.T) {
 			copyNew := func() {
 				require.NoError(t, db.Exec(`INSERT INTO knowledges(id,tenant_id,knowledge_base_id,file_name,file_hash,channel,custom_metadata) VALUES ('manual',1,?,'other.md',?,'web','{}')`, f.ds.KnowledgeBaseID, fmt.Sprintf("%x", md5.Sum([]byte("new")))).Error)
 			}
+			if scenario == "automatic" {
+				_, err = s.ConfigureGitSync(ctx, f.ds.ID, types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"**"}}})
+				require.NoError(t, err)
+			}
 			run := func(body, blob string) *types.GitTaskView {
 				cache.body = body
 				cache.entries = []gitrepo.Entry{{Path: "a.md", BlobID: blob, Size: int64(len(body)), FileHash: fmt.Sprintf("%x", md5.Sum([]byte(body)))}}
 				if scenario == "filename" {
 					cache.entries[0].Path = strings.Repeat("x", types.MaxNameRunes+1) + ".md"
 				}
-				p, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+				var p *types.GitPreview
+				var task *types.GitPreviewTask
+				if scenario == "automatic" {
+					task, err = s.SyncGitNow(ctx, f.ds.ID)
+					require.NoError(t, err)
+					p = &types.GitPreview{ID: task.PreviewID}
+				} else {
+					p, err = s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+				}
 				require.NoError(t, err)
 				if body == "new" && strings.HasSuffix(scenario, "_preview") {
 					require.Equal(t, types.GitConflict, p.Changes[0].Kind)
@@ -164,7 +176,9 @@ func TestGitPublishQueue(t *testing.T) {
 					require.Equal(t, reason, p.Changes[0].Reason)
 					return nil
 				}
-				task, err := s.PublishGit(ctx, f.ds.ID, p.ID, false)
+				if task == nil {
+					task, err = s.PublishGit(ctx, f.ds.ID, p.ID, false)
+				}
 				require.NoError(t, err)
 				require.Equal(t, "queued", task.Status)
 				again, err := s.PublishGit(ctx, f.ds.ID, p.ID, false)
@@ -1463,13 +1477,52 @@ func TestGitPublishQueue(t *testing.T) {
 				retry(v, true)
 				return
 			}
-			if scenario == "unchanged" {
+			if scenario == "unchanged" || scenario == "automatic" {
 				old := v.Results[0]
 				v = run(body, previewBlob)
 				require.Equal(t, "unchanged", v.Results[0].Kind)
 				require.Equal(t, old.SourceURL, v.Results[0].SourceURL)
 				require.Equal(t, id, v.Results[0].KnowledgeID)
 				require.Equal(t, 1, cache.reads)
+				if scenario == "automatic" {
+					cache.entries = []gitrepo.Entry{}
+					_, err = s.SyncGitNow(ctx, f.ds.ID)
+					require.Error(t, err)
+					require.Empty(t, q)
+					cache.entries = []gitrepo.Entry{{Path: "a.md", BlobID: previewBlob, Size: int64(len(body)), FileHash: fmt.Sprintf("%x", md5.Sum([]byte(body)))}}
+					change := types.GitSyncSettings{Branch: "release", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"**"}}}
+					_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
+					require.Error(t, err)
+					preview, err := s.PreviewGitSettings(ctx, f.ds.ID, change)
+					require.NoError(t, err)
+					require.Equal(t, 1, preview.Counts[types.GitAdded])
+					require.False(t, preview.Confirmable)
+					change.PreviewID = preview.ID
+					cache.entries[0].BlobID = strings.Repeat("b", 40)
+					_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
+					require.Error(t, err)
+					cache.entries[0].BlobID = previewBlob
+					change.Branch = "other"
+					_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
+					require.Error(t, err)
+					change.Branch = "release"
+					_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
+					require.NoError(t, err)
+					release, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+					require.NoError(t, err)
+					require.Equal(t, 1, release.Counts[types.GitAdded])
+					change.Branch = "main"
+					preview, err = s.PreviewGitSettings(ctx, f.ds.ID, change)
+					require.NoError(t, err)
+					require.Equal(t, 1, preview.Counts[types.GitUnchanged])
+					change.PreviewID = preview.ID
+					_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
+					require.NoError(t, err)
+					rows, err := s.dsRepo.(GitBindingReader).ReadGitBindings(ctx, 1, f.ds.KnowledgeBaseID, f.ds.ID)
+					require.NoError(t, err)
+					require.Len(t, rows, 1)
+					require.Equal(t, id, rows[0].KnowledgeID)
+				}
 				return
 			}
 			if scenario == "cross_repo" {

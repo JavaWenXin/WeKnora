@@ -244,6 +244,34 @@ function gitPreviewsPath(id: string) {
   return `/api/v1/datasource/${encodeURIComponent(id)}/git/previews`
 }
 
+export interface GitSyncPolicy {
+  mode: 'automatic' | 'manual'
+  schedule: string
+  sync_deletions: boolean
+  include: string[]
+  exclude: string[]
+  authorized_by?: string
+}
+
+interface GitSyncSettings {
+  branch: string
+  snapshot_authorized: boolean
+  policy: GitSyncPolicy
+  preview_id?: string
+}
+
+export function configureGitSync(id: string, settings: GitSyncSettings, isSessionCurrent: () => boolean) {
+  return put(`/api/v1/datasource/${encodeURIComponent(id)}/git/sync-settings`, settings, { timeout: 120000, isSessionCurrent })
+}
+
+export function previewGitSettings(id: string, settings: GitSyncSettings, isSessionCurrent: () => boolean) {
+  return post<GitPreview>(`/api/v1/datasource/${encodeURIComponent(id)}/git/sync-settings/preview`, settings, { timeout: 120000, isSessionCurrent })
+}
+
+export function syncGitNow(id: string, isSessionCurrent: () => boolean) {
+  return post<GitPreviewTask>(`/api/v1/datasource/${encodeURIComponent(id)}/git/sync`, {}, { timeout: 240000, isSessionCurrent })
+}
+
 export function previewGit(id: string, include: string[], exclude: string[], createSeparate: string[] | undefined, isSessionCurrent: () => boolean): Promise<GitPreview> {
   return post<GitPreview>(gitPreviewsPath(id), { include, exclude, create_separate: createSeparate }, { timeout: 120000, isSessionCurrent })
 }

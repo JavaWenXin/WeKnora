@@ -1088,3 +1088,18 @@ test('offers recovery for a verified interrupted submission', async t => {
   await flush()
   assert.match(ui.text(), /retryFile/)
 })
+
+test('automatic Git sources run the saved scope and open the publication task', async t => {
+  const sync = t.mock.fn(async () => ({ id: 'task' }))
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'active', knowledge_base_id: 's',
+      config: { git_sync: { mode: 'automatic', schedule: '0 */30 * * * *', include: ['docs/'] } } }],
+    syncGitNow: sync,
+  }, { admin: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.match(ui.text(), /datasource.syncNow/)
+  await ui.control('t-dropdown-item', 2).onClick()
+  await nextTick()
+  assert.equal(sync.mock.callCount(), 1)
+  assert.equal(ui.control('./DataSourceGitPreview.vue')['source-id'], 'git')
+})

@@ -139,6 +139,14 @@ func (r *DataSourceRepository) ReadGitBindings(ctx context.Context, tenant uint6
 	if tenant == 0 || kb == "" || ds.TenantID != tenant || ds.KnowledgeBaseID != kb || ds.Type != types.ConnectorTypeGitRepo {
 		return nil, datasource.ErrDataSourceNotFound
 	}
+	return r.ReadGitBranchBindings(ctx, ds)
+}
+
+func (r *DataSourceRepository) ReadGitBranchBindings(ctx context.Context, ds *types.DataSource) ([]types.GitBinding, error) {
+	_, branch, err := gitrepo.BindingScope(ds)
+	if err != nil {
+		return nil, err
+	}
 	db := r.db.WithContext(ctx)
 	bindings, err := gitBindings(db, ds)
 	if err != nil {
@@ -158,7 +166,7 @@ func (r *DataSourceRepository) ReadGitBindings(ctx context.Context, tenant uint6
 		Joins("JOIN git_publish_results r ON r.knowledge_id=p.knowledge_id AND r.knowledge_id<>'' AND r.intent_id<>'' AND r.external_id=p.external_id AND r.status='completed' AND r.published_sha=p.published_sha").
 		Joins("JOIN git_preview_tasks t ON t.id=r.task_id AND t.commit_sha=p.published_sha").
 		Joins("JOIN git_previews v ON v.id=t.preview_id AND v.data_source_id=p.data_source_id AND v.tenant_id=p.tenant_id AND v.knowledge_base_id=p.knowledge_base_id").
-		Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=?", tenant, kb, source).Limit(types.GitPreviewEntryLimit).Rows()
+		Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND p.branch=?", ds.TenantID, ds.KnowledgeBaseID, ds.ID, branch).Limit(types.GitPreviewEntryLimit).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +198,7 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 		return db.Session(&gorm.Session{}).Table(table).Where("tenant_id=? AND knowledge_base_id=?", ds.TenantID, ds.KnowledgeBaseID)
 	}
 	var rows []bindingRow
-	if err := scope("git_bindings").Where("data_source_id=?", ds.ID).Limit(types.GitPreviewEntryLimit + 1).Find(&rows).Error; err != nil {
+	if err := scope("git_bindings").Where("data_source_id=? AND branch=?", ds.ID, branch).Limit(types.GitPreviewEntryLimit + 1).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	if len(rows) > types.GitPreviewEntryLimit {
@@ -249,7 +257,7 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 		bindings = append(bindings, row.GitBinding)
 	}
 	var pubs []gitPublication
-	if err := scope("git_publications").Where("(repo_url=? AND branch=?) OR data_source_id=?", repo, branch, ds.ID).Limit(types.GitPreviewEntryLimit + 1).Find(&pubs).Error; err != nil {
+	if err := scope("git_publications").Where("(repo_url=? OR data_source_id=?) AND branch=?", repo, ds.ID, branch).Limit(types.GitPreviewEntryLimit + 1).Find(&pubs).Error; err != nil {
 		return nil, err
 	}
 	if len(pubs) > types.GitPreviewEntryLimit {

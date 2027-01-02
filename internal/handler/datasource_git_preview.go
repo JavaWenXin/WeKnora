@@ -161,3 +161,42 @@ func (h *DataSourceHandler) ConfirmGit(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, task)
 }
+
+func (h *DataSourceHandler) SyncGitNow(c *gin.Context) {
+	var req *struct{}
+	if !gitBody(c, &req) {
+		return
+	}
+	if req == nil {
+		gitPreviewError(c, datasource.ErrInvalidConfig)
+		return
+	}
+	task, err := h.service.SyncGitNow(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		gitPreviewError(c, err)
+		return
+	}
+	c.JSON(http.StatusAccepted, task)
+}
+
+func (h *DataSourceHandler) PreviewGitSettings(c *gin.Context) {
+	var req types.GitSyncSettings
+	if !gitBody(c, &req) {
+		return
+	}
+	p, err := h.service.PreviewGitSettings(c.Request.Context(), c.Param("id"), req)
+	writeGitPreview(c, p, err, 1, 50)
+}
+
+func (h *DataSourceHandler) ConfigureGitSync(c *gin.Context) {
+	var req types.GitSyncSettings
+	if !gitBody(c, &req) {
+		return
+	}
+	policy, err := h.service.ConfigureGitSync(c.Request.Context(), c.Param("id"), req)
+	if err != nil {
+		gitPreviewError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, policy)
+}
