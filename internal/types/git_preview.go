@@ -103,6 +103,7 @@ type GitPreviewTask struct {
 const GitProcessingVersion = "markdown-v1"
 
 const (
+	GitRenamed        = "renamed"
 	GitAdded          = "added"
 	GitUpdated        = "updated"
 	GitRestore        = "restore"
@@ -129,13 +130,14 @@ type GitClaim struct {
 }
 
 type GitDocuments struct {
-	Recoveries    map[string]GitPublishResult
-	Names, Hashes map[string]bool
-	External      map[string][]string
-	ByID          map[string]GitDocument
+	PendingApproval map[string]bool
+	Recoveries      map[string]GitPublishResult
+	Names, Hashes   map[string]bool
+	External        map[string][]string
+	ByID            map[string]GitDocument
 }
 type GitDocument struct {
-	Disabled, IndexReady, Rebuildable                               bool
+	Enabled, Disabled, IndexReady, Rebuildable                      bool
 	EditedChunks, ManuallyEdited, Healthy                           bool
 	Channel, PublishedSHA, BlobID, SourceURL, RepoURL, Branch, Path string
 	SourceID, ExternalID, FileHash, FileName                        string
@@ -160,6 +162,7 @@ type GitBinding struct {
 }
 
 type GitChange struct {
+	PreviousPath   string `json:"previous_path,omitempty"`
 	RestoreTaskID  string `json:"restore_task_id,omitempty"`
 	RecoveryTaskID string `json:"recovery_task_id,omitempty"`
 	FileHash       string `json:"file_hash,omitempty"`

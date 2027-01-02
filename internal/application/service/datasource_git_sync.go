@@ -157,7 +157,16 @@ func (s *DataSourceService) ConfigureGitSync(ctx context.Context, id string, req
 		return nil, err
 	}
 	var scope *types.GitPreview
-	if change.branchChanged || change.rulesChanged {
+	if change.rulesChanged && !change.branchChanged && req.PreviewID == "" {
+		fresh, err := s.previewGitSettings(ctx, change)
+		if err != nil {
+			return nil, err
+		}
+		if len(fresh.ScopeRemoved) > 0 {
+			return nil, types.ErrGitPreviewInvalid
+		}
+	}
+	if change.branchChanged || change.rulesChanged && req.PreviewID != "" {
 		if req.PreviewID == "" {
 			return nil, types.ErrGitPreviewInvalid
 		}
@@ -197,7 +206,10 @@ func (s *DataSourceService) ConfigureGitSync(ctx context.Context, id string, req
 		return nil, err
 	}
 	recordKBActivity(ctx, s.audit, ds.TenantID, ds.KnowledgeBaseID, types.AuditActionDataSourceUpdated, "data_source", id, types.AuditOutcomeSuccess, map[string]any{"type": ds.Type, "changed_fields": append([]string{"git_sync"}, fields[1:]...)})
-	if (change.branchChanged || change.rulesChanged) && (scope == nil || scope.Counts[types.GitPendingDisable] != len(scope.Changes)) {
+	if scope != nil && scope.Counts[types.GitAdded]+scope.Counts[types.GitUpdated]+scope.Counts[types.GitRestore] == 0 {
+		return change.config.GitSync, nil
+	}
+	if change.branchChanged || change.rulesChanged {
 		if _, _, err := s.ReconcileGit(ctx, id); err != nil {
 			return change.config.GitSync, types.ErrGitReconcileAfterSave
 		}

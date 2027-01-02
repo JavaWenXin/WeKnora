@@ -77,6 +77,11 @@ func (r *DataSourceRepository) ApplyGitDisable(ctx context.Context, p *types.Git
 		if err := authorizeGitActor(ctx, tx, ds, p, t.APIKeyID); err != nil {
 			return err
 		}
+		if p.Guarded {
+			if err := authorizeGitVisibility(ctx, tx, ds, p); err != nil {
+				return err
+			}
+		}
 		items, err := disableItems(tx, p, t)
 		if err != nil {
 			return err
@@ -118,7 +123,7 @@ func (r *DataSourceRepository) ApplyGitDisable(ctx context.Context, p *types.Git
 				return err
 			}
 		}
-		reason := "manual"
+		reason := "manual_disable"
 		if p.Guarded {
 			reason = "source_deleted"
 		}

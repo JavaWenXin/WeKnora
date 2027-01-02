@@ -1150,3 +1150,18 @@ test('manual reconciliation displays the complete snapshot without publishing', 
   await nextTick()
   assert.match(ui.text(), /sha-full/)
 })
+
+test('guard approval covers the entire snapshot across pages', async t => {
+  const writes: unknown[] = []
+  const ui = mount(t, { previewGit: () => ({ ...candidates(1), guarded: true }),
+    disableGit: (_s: string, _p: string, selection: unknown) => { writes.push(selection); return {id:'task',preview_id:'p',status:'pending'} },
+  })
+  ui.edit('**')
+  await ui.click()
+  await nextTick()
+  assert.match(ui.text(), /approval_required/)
+  ui.button('reviewDisable').onClick()
+  await nextTick()
+  await ui.button('confirmDisable').onClick()
+  assert.deepEqual(writes, ['all_guarded'])
+})

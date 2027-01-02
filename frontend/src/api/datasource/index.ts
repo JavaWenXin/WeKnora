@@ -162,9 +162,10 @@ export function resolveResourceAncestors(id: string, resourceIds: string[]) {
   return post(`/api/v1/datasource/${id}/resource-ancestors`, { resource_ids: resourceIds }, { timeout: 120000 })
 }
 
-export type GitChangeKind = 'added' | 'updated' | 'restore' | 'unchanged' | 'pending_disable' | 'conflict' | 'skipped'
+export type GitChangeKind = 'renamed' | 'added' | 'updated' | 'restore' | 'unchanged' | 'pending_disable' | 'conflict' | 'skipped'
 
 export interface GitChange {
+  previous_path?: string
   path: string
   kind: GitChangeKind
   reason?: string
@@ -176,6 +177,8 @@ export interface GitChange {
 }
 
 export interface GitPreview {
+  guarded?: boolean
+  scope_removed?: string[]
   id: string
   expires_at: string
   rules_digest: string
@@ -223,9 +226,9 @@ export interface GitTaskView extends GitPreviewTask {
   results: GitTaskResult[]
 }
 
-export function disableGit(id: string, previewID: string, paths: string[], isSessionCurrent: () => boolean): Promise<GitPreviewTask> {
+export function disableGit(id: string, previewID: string, paths: string[] | 'all_guarded', isSessionCurrent: () => boolean): Promise<GitPreviewTask> {
   return post<GitPreviewTask>(`${gitPreviewsPath(id)}/${encodeURIComponent(previewID)}/disable`,
-    { paths }, { timeout: 120000, isSessionCurrent })
+    paths === 'all_guarded' ? { all_guarded: true } : { paths }, { timeout: 120000, isSessionCurrent })
 }
 
 export function retryGitTask(id: string, previewID: string, ordinal: number, generation: number, isSessionCurrent: () => boolean): Promise<GitPreviewTask> {

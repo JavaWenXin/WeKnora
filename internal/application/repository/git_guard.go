@@ -2,16 +2,29 @@ package repository
 
 import (
 	"context"
-	"github.com/Tencent/WeKnora/internal/utils"
-	"github.com/google/uuid"
 	"reflect"
 	"slices"
 	"time"
 
 	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/utils"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
+
+func authorizeGitVisibility(ctx context.Context, tx *gorm.DB, ds *types.DataSource, p *types.GitPreview) error {
+	cfg, err := ds.ParseConfig()
+	if err != nil || cfg == nil || cfg.GitSync == nil || cfg.GitSync.Mode != "automatic" || cfg.GitSync.AuthorizedBy == "" || !slices.Equal(p.Include, cfg.GitSync.Include) || !slices.Equal(p.Exclude, cfg.GitSync.Exclude) {
+		return types.ErrGitPreviewInvalid
+	}
+	if (p.Guarded || p.Automatic && slices.ContainsFunc(p.Changes, func(c types.GitChange) bool { return c.Reason == "disable_after_index" })) && (cfg.GitSync.SyncDeletions == nil || !*cfg.GitSync.SyncDeletions) {
+		return types.ErrGitPreviewInvalid
+	}
+	actor := *p
+	actor.UserID = cfg.GitSync.AuthorizedBy
+	return authorizeGitActor(ctx, tx, ds, &actor, 0)
+}
 
 func finishGitDisables(ctx context.Context, tx *gorm.DB, id string) error {
 	var count int64
@@ -36,6 +49,9 @@ func finishGitDisables(ctx context.Context, tx *gorm.DB, id string) error {
 	if _, err := authorizeGitPublication(ctx, tx, ds, id); err != nil {
 		return err
 	}
+	if err := authorizeGitVisibility(ctx, tx, ds, p); err != nil {
+		return err
+	}
 	p.PublicationCount++
 	current, err := gitPublicationCount(tx, p)
 	if err != nil {
@@ -58,17 +74,17 @@ func finishGitDisables(ctx context.Context, tx *gorm.DB, id string) error {
 	if int64(len(selected)) != count {
 		return types.ErrGitPreviewInvalid
 	}
-	if err := disableGitBatch(tx, ds, p, id, rows, selected, "source_deleted"); err != nil {
+	items, err := prepareGitDisable(tx, p, rows, selected)
+	if err != nil {
+		return err
+	}
+	if err := disableGitBatch(tx, ds, p, id, rows, selected, items, "source_deleted"); err != nil {
 		return err
 	}
 	return pending.Updates(map[string]any{"status": "disabled", "reason": "source_deleted"}).Error
 }
 
-func disableGitBatch(tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, taskID string, rows []types.GitBinding, selected []types.GitChange, reason string) error {
-	items, err := prepareGitDisable(tx, p, rows, selected)
-	if err != nil {
-		return err
-	}
+func disableGitBatch(tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, taskID string, rows []types.GitBinding, selected []types.GitChange, items []gitDisableItem, reason string) error {
 	docs, err := gitDocuments(tx, p.TenantID, p.KnowledgeBaseID, true)
 	if err != nil {
 		return err
@@ -126,7 +142,10 @@ func (r *DataSourceRepository) ApplyGitScope(ctx context.Context, original, upda
 		if task != nil || !reflect.DeepEqual(saved, p) || !ds.UpdatedAt.Equal(original.UpdatedAt) || gitrepo.ConfigVersion(updated, utils.GetMaxFileSize()) != p.ConfigVersion || p.UserID != types.CallerFromContext(ctx).UserID || types.AuthorizeTenantAPIKeyKnowledgeBases(ctx, p.KnowledgeBaseID) != nil {
 			return types.ErrGitPreviewInvalid
 		}
-		key, _ := types.TenantAPIKeyScopeFromContext(ctx)
+		key, hasKey := types.TenantAPIKeyScopeFromContext(ctx)
+		if hasKey && key.KeyID == 0 {
+			return types.ErrGitPreviewInvalid
+		}
 		if err := authorizeGitActor(ctx, tx, updated, p, key.KeyID); err != nil {
 			return err
 		}
@@ -169,7 +188,7 @@ func (r *DataSourceRepository) ApplyGitScope(ctx context.Context, original, upda
 		if err := tx.Create(task).Error; err != nil {
 			return err
 		}
-		if err := disableGitBatch(tx, ds, p, task.ID, rows, selected, "scope_removed"); err != nil {
+		if err := disableGitBatch(tx, ds, p, task.ID, rows, selected, items, "scope_removed"); err != nil {
 			return err
 		}
 		return (&DataSourceRepository{db: tx}).PatchSyncSettings(ctx, updated, ds.Config, fields)

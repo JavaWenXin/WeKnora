@@ -16,6 +16,34 @@ func gitPreviewDocuments(ctx context.Context, tx *gorm.DB, ds *types.DataSource,
 	if err != nil || len(docs.External) == 0 {
 		return docs, err
 	}
+	if preserveGitTags(ds) {
+		byPath := make(map[string]*types.GitBinding, len(bindings))
+		for i := range bindings {
+			b := &bindings[i]
+			if b.Owned {
+				b.FingerprintVerified = false
+				byPath[b.Path] = b
+			}
+		}
+		scope := &types.GitPreview{TenantID: ds.TenantID, KnowledgeBaseID: ds.KnowledgeBaseID, DataSourceID: ds.ID}
+		if err := verifiedGitPublications(tx, scope, func(name, sha string, version uint64) error {
+			if b := byPath[name]; b != nil && b.PublishedSHA == sha && b.Version == version {
+				b.FingerprintVerified = true
+			}
+			return nil
+		}); err != nil {
+			return docs, err
+		}
+		latest := tx.Table("git_preview_tasks t").Select("t.id").Joins("JOIN git_previews p ON p.id=t.preview_id").Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND t.publication_version=1", ds.TenantID, ds.KnowledgeBaseID, ds.ID).Order("t.created_at DESC,t.id DESC").Limit(1)
+		var ids []string
+		if err := tx.Table("git_publish_results").Where("task_id IN (?) AND reason='approval_required' AND knowledge_id<>''", latest).Pluck("knowledge_id", &ids).Error; err != nil {
+			return docs, err
+		}
+		docs.PendingApproval = make(map[string]bool, len(ids))
+		for _, id := range ids {
+			docs.PendingApproval[id] = true
+		}
+	}
 	user := types.CallerFromContext(ctx).UserID
 	var candidates []struct{ TaskID, KnowledgeID, ExternalID string }
 	err = tx.Table("git_publish_results r").Select("r.task_id,r.knowledge_id,r.external_id").

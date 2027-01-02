@@ -138,6 +138,13 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 1)
 	review, err := s.PreviewGit(ctx, ds.ID, []string{"**"}, nil)
 	require.NoError(t, err)
+	readonly := types.WithCaller(ctx, types.Caller{TenantID: h.tenant.ID, UserID: "u", Role: types.TenantRoleViewer})
+	_, err = s.DisableGit(readonly, ds.ID, review.ID, []string{"atlas.md"})
+	require.Error(t, err)
+	cache.head = strings.Repeat("a", 40)
+	_, err = s.DisableGit(ctx, ds.ID, review.ID, []string{"atlas.md"})
+	require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
+	cache.head = strings.Repeat("f", 40)
 	_, err = s.DisableGit(ctx, ds.ID, review.ID, []string{"atlas.md"})
 	require.NoError(t, err)
 	process()
@@ -172,16 +179,134 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	require.Len(t, remaining, 1)
 	require.Equal(t, another, remaining[0].KnowledgeID)
 
+	other.Path = "docs/moved.md"
+	cache.entries = []gitrepo.Entry{other}
+	cache.head = strings.Repeat("3", 40)
+	task, err = s.SyncGitNow(ctx, ds.ID)
+	require.NoError(t, err)
+	process()
+	view, err = s.GetGitTask(ctx, ds.ID, task.PreviewID, 1, 10)
+	require.NoError(t, err)
+	require.Len(t, view.Results, 1)
+	require.Equal(t, "renamed", view.Results[0].Kind)
+	require.Equal(t, another, view.Results[0].KnowledgeID)
+	require.Contains(t, view.Results[0].SourceURL, "/docs/moved.md")
+	require.Empty(t, h.queue.takeTasks(types.TypeDocumentProcess))
+	_, againTask, err := s.ReconcileGit(ctx, ds.ID)
+	require.NoError(t, err)
+	process()
+	view, err = s.GetGitTask(ctx, ds.ID, againTask.PreviewID, 1, 10)
+	require.NoError(t, err)
+	require.Equal(t, types.GitUnchanged, view.Results[0].Kind)
 	settings := types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"atlas.md"}}}
 	cache.entries = []gitrepo.Entry{}
 	_, err = s.ConfigureGitSync(ctx, ds.ID, settings)
 	require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
 	impact, err := s.PreviewGitSettings(ctx, ds.ID, settings)
 	require.NoError(t, err)
-	require.Equal(t, []string{"another.md"}, impact.ScopeRemoved)
+	require.Equal(t, []string{"docs/moved.md"}, impact.ScopeRemoved)
 	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 1)
 	settings.PreviewID = impact.ID
+	cache.head = strings.Repeat("4", 40)
+	_, err = s.ConfigureGitSync(ctx, ds.ID, settings)
+	require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
+	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 1)
+	cache.head = strings.Repeat("3", 40)
 	_, err = s.ConfigureGitSync(ctx, ds.ID, settings)
 	require.NoError(t, err)
 	require.Empty(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body))
+
+	settings.Policy.Include = []string{"**"}
+	settings.PreviewID = ""
+	cache.entries = []gitrepo.Entry{present[0], other}
+	impact, err = s.PreviewGitSettings(ctx, ds.ID, settings)
+	require.NoError(t, err)
+	settings.PreviewID = impact.ID
+	_, err = s.ConfigureGitSync(ctx, ds.ID, settings)
+	require.NoError(t, err)
+	process()
+	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 2)
+	syncView := func() *types.GitTaskView {
+		t.Helper()
+		task, err := s.SyncGitNow(ctx, ds.ID)
+		require.NoError(t, err)
+		process()
+		v, err := s.GetGitTask(ctx, ds.ID, task.PreviewID, 1, 10)
+		require.NoError(t, err)
+		return v
+	}
+	cache.head = strings.Repeat("4", 40)
+	cache.entries = []gitrepo.Entry{{Path: "atlas.md", BlobID: previewBlob, Reason: "too_large"}, other}
+	require.Equal(t, types.GitSkipped, syncView().Results[0].Kind)
+	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 2)
+	cache.head = strings.Repeat("5", 40)
+	cache.entries = []gitrepo.Entry{other, {Path: "new.md", BlobID: strings.Repeat("8", 40), FileHash: strings.Repeat("8", 32), Size: 64}}
+	failed := syncView()
+	require.Equal(t, "failed", failed.Results[2].Status)
+	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 2)
+	settings.PreviewID = ""
+	setDeletion := func(enabled bool) {
+		t.Helper()
+		settings.Policy.SyncDeletions = &enabled
+		_, err = s.ConfigureGitSync(ctx, ds.ID, settings)
+		require.NoError(t, err)
+	}
+	setDeletion(false)
+	cache.entries = []gitrepo.Entry{other}
+	cache.head = strings.Repeat("6", 40)
+	require.Equal(t, "source_deleted", syncView().Results[0].Reason)
+	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 2)
+	setDeletion(true)
+	require.Equal(t, "disabled", syncView().Results[0].Status)
+	setDeletion(false)
+	cache.entries = []gitrepo.Entry{}
+	cache.head = strings.Repeat("7", 40)
+	review, err = s.PreviewGit(ctx, ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	_, err = s.DisableGit(ctx, ds.ID, review.ID, []string{other.Path})
+	require.NoError(t, err)
+	process()
+	cache.entries = []gitrepo.Entry{present[0], other}
+	cache.head = strings.Repeat("8", 40)
+	require.Equal(t, "manual_disable", syncView().Results[1].Reason)
+	visible := h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body)
+	require.Len(t, visible, 1)
+	require.Equal(t, replacement, visible[0].KnowledgeID)
+
+	cache.body = "Indexed while the deletion batch is pending"
+	cache.entries = []gitrepo.Entry{{Path: "aaa.md", BlobID: strings.Repeat("9", 40), Size: int64(len(cache.body)), FileHash: fmt.Sprintf("%x", md5.Sum([]byte(cache.body)))}}
+	cache.head = strings.Repeat("9", 40)
+	setDeletion(true)
+	task, err = s.SyncGitNow(ctx, ds.ID)
+	require.NoError(t, err)
+	process()
+	finish(task)
+	review, err = s.PreviewGit(ctx, ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.True(t, review.Guarded, "publishing new documents must not dilute the original denominator")
+	_, task, err = s.ReconcileGit(ctx, ds.ID)
+	require.NoError(t, err)
+	process()
+	view, err = s.GetGitTask(ctx, ds.ID, task.PreviewID, 1, 10)
+	require.NoError(t, err)
+	require.Equal(t, "approval_required", view.Results[1].Reason)
+	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 2)
+
+	cache.body = "Unverified move with new content"
+	cache.entries = []gitrepo.Entry{present[0], {Path: "zzz.md", BlobID: strings.Repeat("a", 40), Size: int64(len(cache.body)), FileHash: fmt.Sprintf("%x", md5.Sum([]byte(cache.body)))}}
+	cache.head = strings.Repeat("b", 40)
+	task, err = s.SyncGitNow(ctx, ds.ID)
+	require.NoError(t, err)
+	process()
+	docs := h.queue.takeTasks(types.TypeDocumentProcess)
+	require.Len(t, docs, 1)
+	h.models.models[h.kb.EmbeddingModelID].failNextN = 5
+	_ = h.svc.ProcessDocument(types.WithTaskRetryMetadata(t.Context(), 3, 3), docs[0])
+	process()
+	view, err = s.GetGitTask(ctx, ds.ID, task.PreviewID, 1, 10)
+	require.NoError(t, err)
+	require.Equal(t, "failed", view.Results[2].Status)
+	require.Equal(t, "skipped", view.Results[0].Status)
+	require.Equal(t, "index_unverified", view.Results[0].Reason)
+	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, "Indexed while the deletion batch is pending"), 2)
 }

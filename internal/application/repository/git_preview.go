@@ -168,7 +168,7 @@ func (r *DataSourceRepository) ReadGitBranchBindings(ctx context.Context, ds *ty
 		return bindings, nil
 	}
 	rows, err := db.Table("git_publications p").Select("r.knowledge_id,r.ordinal,r.change_data,r.change_digest,t.scope_digest").
-		Joins("JOIN git_publish_results r ON r.knowledge_id=p.knowledge_id AND r.knowledge_id<>'' AND r.intent_id<>'' AND r.external_id=p.external_id AND r.status='completed' AND r.published_sha=p.published_sha").
+		Joins("JOIN git_publish_results r ON r.knowledge_id=p.knowledge_id AND r.knowledge_id<>'' AND (r.intent_id<>'' OR r.reason='renamed') AND r.external_id=p.external_id AND r.status='completed' AND r.published_sha=p.published_sha").
 		Joins("JOIN git_preview_tasks t ON t.id=r.task_id AND t.commit_sha=p.published_sha").
 		Joins("JOIN git_previews v ON v.id=t.preview_id AND v.data_source_id=p.data_source_id AND v.tenant_id=p.tenant_id AND v.knowledge_base_id=p.knowledge_base_id").
 		Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND p.branch=?", ds.TenantID, ds.KnowledgeBaseID, ds.ID, branch).Limit(types.GitPreviewEntryLimit).Rows()
@@ -269,18 +269,14 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 		return nil, types.ErrGitPreviewInvalid
 	}
 	autoDisabled := map[string]bool{}
-	for _, pub := range pubs {
-		if pub.DisabledTaskID == "" {
-			continue
-		}
+	if slices.ContainsFunc(pubs, func(pub gitPublication) bool { return pub.DisabledTaskID != "" }) {
 		var ids []string
-		if err := db.Table("git_disable_items d").Joins("JOIN git_publications g ON g.disabled_task_id=d.task_id AND g.knowledge_id=d.knowledge_id AND g.external_id=d.external_id").Where("g.tenant_id=? AND g.knowledge_base_id=? AND g.data_source_id=? AND d.status='disabled' AND d.reason IN ('source_deleted','scope_removed')", ds.TenantID, ds.KnowledgeBaseID, ds.ID).Pluck("d.knowledge_id", &ids).Error; err != nil {
+		if err := db.Session(&gorm.Session{NewDB: true}).Table("git_disable_items d").Joins("JOIN git_publications g ON g.disabled_task_id=d.task_id AND g.knowledge_id=d.knowledge_id AND g.external_id=d.external_id").Where("g.tenant_id=? AND g.knowledge_base_id=? AND g.data_source_id=? AND d.status='disabled' AND d.reason IN ('source_deleted','scope_removed')", ds.TenantID, ds.KnowledgeBaseID, ds.ID).Pluck("d.knowledge_id", &ids).Error; err != nil {
 			return nil, err
 		}
 		for _, id := range ids {
 			autoDisabled[id] = true
 		}
-		break
 	}
 	for _, pub := range pubs {
 		if pub.RepoURL != repo || pub.Branch != branch || pub.ExternalID != gitrepo.ExternalID(repo, branch, pub.Path) {
@@ -403,6 +399,14 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 				previous[b.Path] = b
 			}
 		}
+		if p.Automatic {
+			if err := authorizeGitActor(ctx, tx, &ds, p, task.APIKeyID); err != nil {
+				return err
+			}
+			if err := authorizeGitVisibility(ctx, tx, &ds, p); err != nil {
+				return err
+			}
+		}
 		if err := restoreGitSelection(ctx, tx, &ds, p, task, previous); err != nil {
 			return err
 		}
@@ -429,6 +433,11 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 				results[i].PathDigest = gitPathDigest(c.Path)
 			}
 			results[i].GitPublishResult = types.GitPublishResult{TaskID: task.ID, Ordinal: i, Status: status, Reason: c.Reason}
+			if c.Kind == types.GitRenamed {
+				if err := renameGitDocument(tx, &ds, p, c, previous[c.PreviousPath], &results[i].GitPublishResult); err != nil {
+					return err
+				}
+			}
 			if c.RecoveryTaskID != "" {
 				old, ok := docs.Recoveries[c.Path]
 				if !ok || old.TaskID != c.RecoveryTaskID {
