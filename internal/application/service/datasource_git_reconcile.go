@@ -20,6 +20,6 @@ func (s *DataSourceService) ReconcileGit(ctx context.Context, id string) (*types
 		p, err := s.PreviewGit(ctx, id, []string{"**"}, nil)
 		return p, nil, err
 	}
-	task, err := s.publishGitSnapshot(ctx, ds)
+	task, err := s.requestGitCheck(ctx, id, true)
 	return nil, task, err
 }

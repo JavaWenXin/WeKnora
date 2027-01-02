@@ -1,0 +1,235 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
+	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/hibiken/asynq"
+	"github.com/stretchr/testify/require"
+)
+
+type scheduleCache struct {
+	*previewCache
+	heads   atomic.Int32
+	resolve func() (string, error)
+}
+
+func (c *scheduleCache) ReadManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64) (gitrepo.ManifestResult, error) {
+	cache := *c.previewCache
+	return cache.ReadManifest(ctx, tenant, source, load, rules, limit)
+}
+
+func (c *scheduleCache) WithManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64, use func(context.Context, gitrepo.ManifestResult) error) error {
+	cache := *c.previewCache
+	return cache.WithManifest(ctx, tenant, source, load, rules, limit, use)
+}
+
+func (c *scheduleCache) ResolveHead(context.Context, *types.DataSourceConfig) (string, error) {
+	c.heads.Add(1)
+	if c.resolve != nil {
+		return c.resolve()
+	}
+	return previewBlob, nil
+}
+
+func scheduleFixture(t *testing.T) (*DataSourceService, *sqliteDataSourceDeleteFixture, context.Context, *scheduleCache, chan *asynq.Task) {
+	t.Helper()
+	s, f, ctx := memberPreviewFixture(t)
+	installGitPreviewTables(t, f)
+	c := &scheduleCache{previewCache: &previewCache{entries: []gitrepo.Entry{{Path: "a.md", BlobID: previewBlob, FileHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}
+	s.gitCache = c
+	s.tenantRepo = &processSyncTenantRepo{tenant: &types.Tenant{ID: 1}}
+	q := make(chan *asynq.Task, 8)
+	s.taskEnqueuer = syncScheduleRecorder{q}
+	_, err := s.ConfigureGitSync(ctx, f.ds.ID, types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"**"}}})
+	require.NoError(t, err)
+	return s, f, ctx, c, q
+}
+
+func TestGitScheduledCheck(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	now := time.Now().Add(3 * time.Hour).Truncate(time.Hour)
+	require.NoError(t, s.CheckGitSchedules(t.Context(), now))
+	require.Len(t, q, 1)
+	var job gitJob
+	require.NoError(t, json.Unmarshal((<-q).Payload(), &job))
+	require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, job.ID, "queued", "completed", "", job.Generation))
+	require.NoError(t, s.CheckGitSchedules(t.Context(), now.Add(time.Minute)))
+	ds, err := s.GetDataSource(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.NotNil(t, ds.LastSyncAt)
+	c.wait = func() { t.Error("unchanged check fetched a manifest") }
+	require.NoError(t, s.CheckGitSchedules(t.Context(), now.Add(30*time.Minute)))
+	require.Empty(t, q)
+	require.EqualValues(t, 2, c.heads.Load())
+	latest, err := s.GetDataSource(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Equal(t, ds.LastSyncAt, latest.LastSyncAt)
+	var state types.GitCheckState
+	require.NoError(t, json.Unmarshal(latest.LastSyncResult, &state))
+	require.True(t, state.CheckedAt.Equal(now.Add(30*time.Minute)))
+	require.Equal(t, "system", state.Trigger)
+	require.Equal(t, "u", state.AuthorizedBy)
+}
+
+func TestGitSchedulePauseResume(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	require.NoError(t, s.PauseDataSource(ctx, f.ds.ID))
+	require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now().Add(time.Hour)))
+	require.Zero(t, c.heads.Load())
+	task, err := s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Len(t, q, 1)
+	ds, err := s.GetDataSource(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Equal(t, "paused", ds.Status)
+	require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, task.ID, "queued", "completed", "", task.Generation))
+	require.NoError(t, s.ResumeDataSource(ctx, f.ds.ID))
+	require.EqualValues(t, 2, c.heads.Load())
+	require.Len(t, q, 1)
+}
+
+func TestGitScheduleAuthorization(t *testing.T) {
+	for _, sql := range []string{"UPDATE users SET is_active=false", "UPDATE tenant_members SET role='viewer'", "UPDATE tenant_members SET status='suspended'"} {
+		t.Run(sql, func(t *testing.T) {
+			s, f, ctx, c, q := scheduleFixture(t)
+			require.NoError(t, f.db.Exec(sql).Error)
+			require.Error(t, s.CheckGitSchedules(t.Context(), time.Now().Add(time.Hour)))
+			ds, err := s.GetDataSource(ctx, f.ds.ID)
+			require.NoError(t, err)
+			require.Equal(t, "paused", ds.Status)
+			require.Equal(t, "git_authorization_failed", ds.ErrorMessage)
+			_, err = s.SyncGitNow(ctx, f.ds.ID)
+			require.Error(t, err)
+			require.Error(t, s.ResumeDataSource(ctx, f.ds.ID))
+			require.Zero(t, c.heads.Load())
+			require.Empty(t, q)
+		})
+	}
+}
+
+func TestGitChecksQueueAcrossSchedulers(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	ds, err := s.GetDataSource(ctx, f.ds.ID)
+	require.NoError(t, err)
+	for _, id := range []string{"second", "third"} {
+		copy := *ds
+		copy.ID = id
+		require.NoError(t, s.dsRepo.Create(ctx, &copy))
+	}
+	now := time.Now().Add(2 * time.Hour).Truncate(time.Hour)
+	entered := make(chan bool, 3)
+	release := make(chan bool)
+	c.resolve = func() (string, error) { entered <- true; <-release; return previewBlob, nil }
+	done := make(chan error, 1)
+	go func() { done <- s.CheckGitSchedules(t.Context(), now) }()
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("two checks expected")
+		}
+	}
+	for range 3 {
+		task, err := s.SyncGitNow(ctx, f.ds.ID)
+		require.NoError(t, err)
+		require.Equal(t, "queued", task.Status)
+	}
+	require.Empty(t, entered)
+	close(release)
+	require.NoError(t, <-done)
+	require.Len(t, q, 2)
+	for range 2 {
+		var job gitJob
+		require.NoError(t, json.Unmarshal((<-q).Payload(), &job))
+		require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, job.ID, "queued", "completed", "", job.Generation))
+	}
+	require.NoError(t, s.CheckGitSchedules(t.Context(), now.Add(time.Minute)))
+	require.EqualValues(t, 4, c.heads.Load())
+	require.Len(t, q, 1)
+	require.NoError(t, s.CheckGitSchedules(t.Context(), now.Add(2*time.Minute)))
+	require.EqualValues(t, 4, c.heads.Load())
+}
+
+func TestGitSchedulePublicationCompletionAndRetry(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	task, err := s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, task.ID, "queued", "failed", "submission_failed", task.Generation))
+	task, err = s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Len(t, q, 2)
+	require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, task.ID, "queued", "completed", "", task.Generation))
+	ds, err := s.GetDataSource(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.NotNil(t, ds.LastSyncAt)
+	_, err = s.ConfigureGitSync(ctx, f.ds.ID, types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"a.md"}}})
+	require.NoError(t, err)
+	require.Len(t, q, 3)
+	taskView, err := s.GetGitTask(ctx, f.ds.ID, "", 1, 10)
+	require.NoError(t, err)
+	require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, taskView.ID, "queued", "completed", "", taskView.Generation))
+	c.entries = []gitrepo.Entry{}
+	_, _, err = s.ReconcileGit(ctx, f.ds.ID)
+	require.Error(t, err)
+	require.Len(t, q, 3)
+}
+
+func TestGitScheduleRestartWaitsForOriginalPublication(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	original, err := s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Len(t, q, 1)
+	<-q
+	require.NoError(t, f.db.Exec("UPDATE git_recovery SET lease_until='2000-01-01 00:00:00'").Error)
+	restarted := *s
+	require.NoError(t, restarted.RecoverGitPublications(t.Context()))
+	require.Len(t, q, 1)
+	var recovery gitJob
+	require.NoError(t, json.Unmarshal((<-q).Payload(), &recovery))
+	require.Equal(t, original.ID, recovery.ID)
+	now := time.Now().Add(24 * time.Hour)
+	require.NoError(t, restarted.CheckGitSchedules(t.Context(), now))
+	require.EqualValues(t, 1, c.heads.Load())
+	require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, recovery.ID, "queued", "completed", "", recovery.Generation))
+	require.NoError(t, restarted.CheckGitSchedules(t.Context(), now))
+	require.NoError(t, restarted.CheckGitSchedules(t.Context(), now))
+	require.EqualValues(t, 2, c.heads.Load())
+	require.Empty(t, q)
+}
+
+func TestGitScheduledCheckRejectsStaleAuthorization(t *testing.T) {
+	s, f, _, c, q := scheduleFixture(t)
+	c.resolve = func() (string, error) { return previewBlob, f.db.Exec("UPDATE users SET is_active=false").Error }
+	require.Error(t, s.CheckGitSchedules(t.Context(), time.Now().Add(time.Hour)))
+	require.Empty(t, q)
+}
+
+func TestGitSchedulePauseBeforePublication(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	c.after = func() { require.NoError(t, s.PauseDataSource(ctx, f.ds.ID)) }
+	require.Error(t, s.CheckGitSchedules(t.Context(), time.Now().Add(time.Hour)))
+	require.Empty(t, q)
+}
+
+func TestGitQueuedReconciliationSurvivesOrdinaryTriggers(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	task, err := s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	_, queued, err := s.ReconcileGit(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Empty(t, queued.ID)
+	require.Equal(t, "queued", queued.Status)
+	_, err = s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Len(t, q, 1)
+	require.NoError(t, s.dsRepo.(gitExecutorStore).FinishGitTask(ctx, task.ID, "queued", "completed", "", task.Generation))
+	require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now()))
+	require.Len(t, q, 2)
+	require.EqualValues(t, 2, c.heads.Load())
+}

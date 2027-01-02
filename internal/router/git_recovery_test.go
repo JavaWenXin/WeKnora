@@ -127,3 +127,37 @@ func TestGitRecoveryRedisLifecycle(t *testing.T) {
 		})
 	}
 }
+
+type recoveringSchedule struct {
+	recoveryDataSource
+	start func(context.Context) error
+}
+
+func (s recoveringSchedule) StartGitSchedules(ctx context.Context) error { return s.start(ctx) }
+
+func TestGitSchedulingStartsAfterSuccessfulRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var wg sync.WaitGroup
+		attempts := 0
+		var starts atomic.Int32
+		ds := recoveringSchedule{recoveryDataSource: recoveryDataSource{scan: func(context.Context) error {
+			attempts++
+			if attempts == 1 {
+				return errors.New("temporarily unavailable")
+			}
+			return nil
+		}}, start: func(context.Context) error { starts.Add(1); return nil }}
+		cancel := startGitRecovery(ds, &wg)
+		synctest.Wait()
+		if starts.Load() != 0 {
+			t.Fatal("started before recovery")
+		}
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		cancel()
+		wg.Wait()
+		if starts.Load() != 1 || attempts != 3 {
+			t.Fatalf("starts=%d recovery=%d", starts.Load(), attempts)
+		}
+	})
+}

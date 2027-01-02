@@ -205,15 +205,7 @@ func (s *DataSourceService) ConfigureGitSync(ctx context.Context, id string, req
 	return change.config.GitSync, nil
 }
 
-func (s *DataSourceService) SyncGitNow(ctx context.Context, id string) (*types.GitPreviewTask, error) {
-	ds, err := s.readGitSource(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	return s.publishGitSnapshot(ctx, ds)
-}
-
-func (s *DataSourceService) publishGitSnapshot(ctx context.Context, ds *types.DataSource) (*types.GitPreviewTask, error) {
+func (s *DataSourceService) publishGitSnapshot(ctx context.Context, ds *types.DataSource, version, sha string) (*types.GitPreviewTask, error) {
 	id := ds.ID
 	cfg, err := ds.ParseConfig()
 	if err != nil || ds.Type != types.ConnectorTypeGitRepo || cfg == nil || cfg.GitSync == nil ||
@@ -231,8 +223,15 @@ func (s *DataSourceService) publishGitSnapshot(ctx context.Context, ds *types.Da
 	if err != nil {
 		return nil, err
 	}
-	if p.ConfigVersion != gitrepo.ConfigVersion(ds, utils.GetMaxFileSize()) {
+	if p.SHA != sha || p.ConfigVersion != version || p.ConfigVersion != gitrepo.ConfigVersion(ds, utils.GetMaxFileSize()) {
 		return nil, types.ErrGitPreviewInvalid
+	}
+	store, ok := s.dsRepo.(gitScheduleStore)
+	if !ok {
+		return nil, errGitBindings
+	}
+	if err := store.CheckGitActor(ctx, ds, cfg.GitSync.AuthorizedBy, 0); err != nil {
+		return nil, err
 	}
 	if _, err := s.saveGitPreview(ctx, p); err != nil {
 		return nil, err

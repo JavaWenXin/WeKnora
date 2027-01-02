@@ -858,3 +858,19 @@ func TestCacheManifestRecovery(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 3, r.posts.Load())
 }
+
+func TestGitCheckPinsHeadWithoutFetchingPack(t *testing.T) {
+	c, cfg, r := fixture(t)
+	sha, err := c.ResolveHead(t.Context(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, r.head, sha)
+	require.Zero(t, r.posts.Load())
+	r.want = sha
+	r.head = strings.Repeat("b", 40)
+	rules, err := CompileRules([]string{"**"}, nil)
+	require.NoError(t, err)
+	m, err := c.ReadManifest(WithTargetCommit(t.Context(), sha), 1, "source", fixedConfig(cfg), rules, 1024)
+	require.NoError(t, err)
+	require.Equal(t, sha, m.SHA)
+	require.EqualValues(t, 1, r.posts.Load())
+}

@@ -78,6 +78,7 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	require.NoError(t, db.Create(&types.KnowledgeTag{ID: "manual", Name: "label", TenantID: h.tenant.ID, KnowledgeBaseID: h.kb.ID}).Error)
 	require.NoError(t, h.svc.SetKnowledgeTags(h.writeCtx(), first, []string{"manual"}))
 	for _, sha := range []string{previewBlob, strings.Repeat("e", 40)} {
+		cache.head = sha
 		cache.scan = func(*gitrepo.Rules) gitrepo.ManifestResult {
 			return gitrepo.ManifestResult{SHA: sha, Entries: cache.entries}
 		}

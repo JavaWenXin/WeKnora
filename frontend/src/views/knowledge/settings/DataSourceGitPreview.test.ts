@@ -33,7 +33,7 @@ function mount(t: test.TestContext, api: Record<string, unknown>, settings?: { a
     ['weknora_memberships', JSON.stringify([{ tenant_id: settings?.tenantId ?? 1, role: 'admin' }])],
   ])
   const activeUser = ref(settings?.userId ?? 'u')
-  const window = new EventTarget()
+  const window = Object.assign(new EventTarget(), { setTimeout, clearTimeout })
   function changeStorage(key: string | null, value: string | null, notify = true) {
     if (!key) storage.clear()
     else if (value === null) storage.delete(key)
@@ -259,7 +259,7 @@ for (const admin of [true, false]) {
     }, { admin })
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(ui.text().includes('datasource.gitRepo.openPreview'), admin)
-    assert.doesNotMatch(ui.text(), /datasource.syncNow/)
+    assert.equal(ui.text().includes('datasource.syncNow'), admin)
     if (admin) {
       ui.control('t-dropdown-item', 1).onClick()
       await nextTick()
@@ -1102,6 +1102,46 @@ test('automatic Git sources run the saved scope and open the publication task', 
   await nextTick()
   assert.equal(sync.mock.callCount(), 1)
   assert.equal(ui.control('./DataSourceGitPreview.vue')['source-id'], 'git')
+})
+
+test('paused Git source shows independent check and publication times and queued work', async t => {
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'paused', knowledge_base_id: 's',
+      config: { git_sync: { mode: 'automatic', schedule: '0 */5 * * * *' } },
+      last_sync_at: '2027-01-01T00:00:00Z', last_sync_result: { checked_at: '2027-01-02T00:00:00Z', pending: true } }],
+  }, { admin: true })
+  await flush()
+  assert.match(ui.text(), /datasource.status.paused/)
+  assert.match(ui.text(), /gitRepo.lastCheck/)
+  assert.match(ui.text(), /gitRepo.lastSuccessTime/)
+  assert.match(ui.text(), /gitRepo.queued/)
+  assert.ok(ui.text().includes(new Date('2027-01-01T00:00:00Z').toLocaleString()))
+  assert.ok(ui.text().includes(new Date('2027-01-02T00:00:00Z').toLocaleString()))
+})
+
+test('manual Git sync opens the generated preview without confirming publication', async t => {
+  const sync = t.mock.fn(async () => ({ status: 'preview', preview_id: 'new' }))
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'paused', knowledge_base_id: 's' }],
+    syncGitNow: sync,
+  }, { admin: true })
+  await flush()
+  await ui.control('t-dropdown-item', 2).onClick()
+  await nextTick()
+  assert.equal(sync.mock.callCount(), 1)
+  assert.equal(ui.control('./DataSourceGitPreview.vue')['generated-preview'], 'new')
+})
+
+test('unchanged automatic Git check leaves the latest publication drawer closed', async t => {
+  const ui = mount(t, {
+    listDataSources: () => [{ id: 'git', name: 'Docs', type: 'git_repo', status: 'active', knowledge_base_id: 's',
+      config: { git_sync: { mode: 'automatic', schedule: '0 */15 * * * *' } } }],
+    syncGitNow: async () => ({ status: 'unchanged' }),
+  }, { admin: true })
+  await flush()
+  await ui.control('t-dropdown-item', 2).onClick()
+  await nextTick()
+  assert.equal(ui.control('./DataSourceGitPreview.vue'), undefined)
 })
 
 test('manual reconciliation displays the complete snapshot without publishing', async t => {

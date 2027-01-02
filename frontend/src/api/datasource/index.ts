@@ -274,7 +274,7 @@ export function reconcileGit(id: string, isSessionCurrent: () => boolean) {
 }
 
 export function syncGitNow(id: string, isSessionCurrent: () => boolean) {
-  return post<GitPreviewTask>(`/api/v1/datasource/${encodeURIComponent(id)}/git/sync`, {}, { timeout: 240000, isSessionCurrent })
+  return post<GitPreviewTask | { status: 'preview' | 'unchanged'; preview_id: string }>(`/api/v1/datasource/${encodeURIComponent(id)}/git/sync`, {}, { timeout: 240000, isSessionCurrent })
 }
 
 export function previewGit(id: string, include: string[], exclude: string[], createSeparate: string[] | undefined, isSessionCurrent: () => boolean): Promise<GitPreview> {

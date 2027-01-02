@@ -154,3 +154,9 @@ func TestDataSourceResponse_NoConfig(t *testing.T) {
 	// No config jsonb stored → no config object in the response.
 	assert.NotContains(t, string(body), `"config":`)
 }
+
+func TestGitScheduleResponse(t *testing.T) {
+	ds := &types.DataSource{Type: types.ConnectorTypeGitRepo, LastSyncResult: types.JSON(`{"lease":"private","pending_key":12,"pending_user":"other","version":"internal","checked_at":"2027-01-02T00:00:00Z","status":"checking","pending":true}`)}
+	response := NewDataSourceResponses([]*types.DataSource{ds})[0]
+	assert.JSONEq(t, `{"checked_at":"2027-01-02T00:00:00Z","status":"checking","pending":true}`, string(response.LastSyncResult))
+}

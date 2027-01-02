@@ -36,6 +36,7 @@ const loading = ref(false)
 const editorVisible = ref(false)
 const editingDs = ref<DataSource | null>(null)
 const previewId = ref('')
+const generatedPreview = ref('')
 const { available: gitAvailable, checkSession, sessionGuard } = useGitSession()
 const syncingGit = ref(new Set<string>())
 async function runGit(ds: DataSource) {
@@ -43,16 +44,22 @@ async function runGit(ds: DataSource) {
   const current = sessionGuard()
   syncingGit.value.add(ds.id)
   try {
-    await syncGitNow(ds.id, current)
-    if (current()) openGitPreview(ds.id)
+    const result = await syncGitNow(ds.id, current)
+    if (!current()) return
+    if (result.status === 'unchanged') MessagePlugin.info(t('datasource.gitRepo.noChanges'))
+    else if (result.status === 'queued' && !result.id) MessagePlugin.info(t('datasource.gitRepo.queued'))
+    else openGitPreview(ds.id, result.status === 'preview' ? result.preview_id : '')
+    await loadList(true)
   } catch {
     if (current()) MessagePlugin.error(t('datasource.syncFailed'))
   } finally {
     syncingGit.value.delete(ds.id)
   }
 }
-function openGitPreview(id: string) {
-  if (checkSession()) previewId.value = id
+function openGitPreview(id: string, generated = '') {
+  if (!checkSession()) return
+  generatedPreview.value = generated
+  previewId.value = id
 }
 const previewSource = computed(() => dataSources.value.find(ds =>
   ds.id === previewId.value && ds.type === 'git_repo' && ds.knowledge_base_id === props.kbId && gitAvailable.value,
@@ -93,7 +100,8 @@ async function loadList(silent = false) {
     }
     emit('count', dataSources.value.length)
 
-    const hasRunningSync = dataSources.value.some(ds => ds.latest_sync_log?.status === 'running')
+    const hasRunningSync = dataSources.value.some(ds => ds.latest_sync_log?.status === 'running' ||
+      (ds.type === 'git_repo' && ds.config?.git_sync && (ds.last_sync_result?.pending || ['checking', 'publishing'].includes(ds.last_sync_result?.status))))
     if (hasRunningSync) {
       schedulePolling()
     } else {
@@ -290,7 +298,7 @@ onBeforeUnmount(() => {
                         <t-icon name="browse" /> {{ t('datasource.gitRepo.openPreview') }}
                       </t-dropdown-item>
                       <t-dropdown-item
-                        v-if="gitAvailable && ds.type === 'git_repo' && ds.config?.git_sync?.mode === 'automatic'"
+                        v-if="gitAvailable && ds.type === 'git_repo'"
                         :disabled="syncingGit.has(ds.id)"
                         @click="runGit(ds)"
                       >
@@ -351,8 +359,14 @@ onBeforeUnmount(() => {
                 {{ statusLabel(ds.status) }}
               </span>
             </p>
-            <p v-if="ds.type === 'git_repo' && ds.config?.git_sync" class="ds-card__detail">
-              {{ scheduleLabel(ds.config.git_sync.schedule) }} · {{ t('datasource.gitRepo.policyHint') }}
+            <p v-if="ds.type === 'git_repo' && ds.config?.git_sync" class="ds-card__detail ds-card__detail--git">
+              {{ scheduleLabel(ds.config.git_sync.schedule) }}
+              <span v-if="ds.last_sync_result?.pending"> · {{ t('datasource.gitRepo.queued') }}</span>
+              <span v-else-if="ds.last_sync_result?.status === 'checking'"> · {{ t('datasource.gitRepo.checking') }}</span>
+              <span v-else-if="ds.last_sync_result?.status === 'publishing'"> · {{ t('datasource.gitRepo.processing') }}</span>
+              <span v-else-if="ds.last_sync_result?.status === 'failed'"> · {{ t('datasource.gitRepo.taskFailed') }}</span>
+              <br>{{ t('datasource.gitRepo.lastCheck') }} {{ ds.last_sync_result?.checked_at ? new Date(ds.last_sync_result.checked_at).toLocaleString() : '—' }}
+              <br>{{ t('datasource.gitRepo.lastSuccessTime') }} {{ lastSyncFullTime(ds) || '—' }}
             </p>
             <p v-else-if="ds.type === 'git_repo'" class="ds-card__detail" :title="t('datasource.gitRepo.preview')">
               {{ t('datasource.gitRepo.preview') }}
@@ -380,7 +394,9 @@ onBeforeUnmount(() => {
             </p>
             <div v-if="ds.error_message" class="ds-card__error">
               <t-icon name="error-circle-filled" size="14px" />
-              <span>{{ ds.error_message }}</span>
+              <span v-if="ds.type === 'git_repo' && ds.error_message === 'git_authorization_failed'">{{ t('datasource.gitRepo.authFailed') }}</span>
+              <span v-else-if="ds.type === 'git_repo' && ds.error_message === 'git_check_failed'">{{ t('datasource.syncFailed') }}</span>
+              <span v-else>{{ ds.error_message }}</span>
             </div>
           </div>
         </component>
@@ -421,6 +437,7 @@ onBeforeUnmount(() => {
         :key="`${previewSource.id}:${previewSource.updated_at}`"
         :source-id="previewSource.id"
         :policy="previewSource.config?.git_sync"
+        :generated-preview="generatedPreview"
       />
     </t-drawer>
 
@@ -628,6 +645,10 @@ onBeforeUnmount(() => {
     line-height: 1.45;
     color: var(--td-text-color-placeholder);
     min-width: 0;
+  }
+
+  &__detail--git {
+    display: block;
   }
 
   &__sync-result {

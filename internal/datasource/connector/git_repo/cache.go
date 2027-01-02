@@ -87,6 +87,26 @@ type ManifestResult struct {
 	Unmatched  UnmatchedRules
 }
 
+type targetCommitKey struct{}
+
+func WithTargetCommit(ctx context.Context, sha string) context.Context {
+	return context.WithValue(ctx, targetCommitKey{}, sha)
+}
+
+func (c *SnapshotCache) ResolveHead(ctx context.Context, cfg *types.DataSourceConfig) (string, error) {
+	if cfg == nil || cfg.Settings["snapshot_authorized"] != true {
+		return "", datasource.ErrInvalidConfig
+	}
+	t, err := parseTarget(cfg)
+	if err != nil {
+		return "", err
+	}
+	token, _ := cfg.Credentials["access_token"].(string)
+	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+	defer cancel()
+	return c.client.resolveHead(ctx, t, token)
+}
+
 func (c *SnapshotCache) ReadManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *Rules, limit int64) (ManifestResult, error) {
 	var result ManifestResult
 	err := c.WithManifest(ctx, tenant, source, load, rules, limit, func(_ context.Context, m ManifestResult) error { result = m; return nil })
@@ -101,7 +121,14 @@ func (c *SnapshotCache) WithManifest(ctx context.Context, tenant uint64, source 
 		return errors.New("missing git manifest callback")
 	}
 	var result ManifestResult
-	return c.withPack(ctx, tenant, source, load, plumbing.ZeroHash, func(ctx context.Context, s snapshot, objects *objectMap, _ string) error {
+	target := plumbing.ZeroHash
+	if sha, ok := ctx.Value(targetCommitKey{}).(string); ok {
+		target = plumbing.NewHash(sha)
+		if target.IsZero() || target.String() != sha {
+			return types.ErrGitPreviewInvalid
+		}
+	}
+	return c.withPack(ctx, tenant, source, load, target, func(ctx context.Context, s snapshot, objects *objectMap, _ string) error {
 		entries, missing, err := objects.ManifestWithUnmatched(ctx, s.head, rules, limit)
 		if err != nil {
 			return err

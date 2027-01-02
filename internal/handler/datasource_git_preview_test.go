@@ -21,6 +21,10 @@ import (
 
 type httpGitCache struct{ service.GitSnapshotCache }
 
+func (httpGitCache) ResolveHead(context.Context, *types.DataSourceConfig) (string, error) {
+	return strings.Repeat("a", 40), nil
+}
+
 type disableHTTPService struct {
 	*service.DataSourceService
 	t *testing.T
@@ -82,6 +86,8 @@ func TestGitPreviewHTTP(t *testing.T) {
 	require.NoError(t, db.Exec(string(sql)).Error)
 	require.NoError(t, db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP,parse_status text DEFAULT 'completed',pending_subtasks_count integer DEFAULT 0,enable_status text DEFAULT 'enabled')`).Error)
 	require.NoError(t, db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp,index_status text DEFAULT 'ready',is_enabled boolean DEFAULT true)`).Error)
+	require.NoError(t, db.Exec("CREATE TABLE users(id text PRIMARY KEY,is_active boolean,deleted_at timestamp)").Error)
+	require.NoError(t, db.Exec("INSERT INTO users VALUES('u',true,NULL)").Error)
 	members := repository.NewTenantMemberRepository(db)
 	for _, user := range []string{"u", "other"} {
 		require.NoError(t, members.Create(t.Context(), &types.TenantMember{TenantID: 1, UserID: user, Role: types.TenantRoleAdmin}))
@@ -121,7 +127,7 @@ func TestGitPreviewHTTP(t *testing.T) {
 	}
 	call("POST", "/sync", "{}", 400)
 	call("POST", "/git/sync", `{"confirm_removal":true}`, 400)
-	call("POST", "/git/sync", `{}`, 400)
+	require.Contains(t, call("POST", "/git/sync", `{}`, 202), `"status":"preview"`)
 	require.Contains(t, call("POST", "/git/reconcile", `{}`, 200), `"confirmable":true`)
 	policy := `{"branch":"main","snapshot_authorized":true,"policy":{"mode":"automatic","include":["**"],"sync_deletions":false}}`
 	caller.Role = types.TenantRoleViewer
@@ -174,11 +180,11 @@ func TestGitPreviewHTTP(t *testing.T) {
 	call("POST", "/git/previews", `{"include":["**"],"create_separate":["b.md"]}`, 400)
 	require.Contains(t, call("GET", path+"/task", "", 200), `"status":"pending"`)
 	call("GET", "/git/tasks/latest", "", 404)
-	require.Contains(t, call("POST", "/git/reconcile", `{}`, 202), `"status":"queued"`)
 	var automatic types.GitPreviewTask
 	require.NoError(t, json.Unmarshal([]byte(call("POST", "/git/sync", `{}`, 202)), &automatic))
 	require.Equal(t, "queued", automatic.Status)
 	require.NotEmpty(t, automatic.PreviewID)
+	require.Contains(t, call("POST", "/git/reconcile", `{}`, 202), `"status":"queued"`)
 
 	var latest types.GitTaskView
 	require.NoError(t, json.Unmarshal([]byte(call("GET", "/git/tasks/latest?page=2&page_size=1", "", 200)), &latest))
@@ -194,8 +200,6 @@ func TestGitPreviewHTTP(t *testing.T) {
 	require.Len(t, latest.Results, 1)
 	require.Equal(t, "queued", latest.Results[0].Status)
 	require.Empty(t, latest.Results[0].Reason)
-	require.NoError(t, db.Exec("CREATE TABLE users(id text PRIMARY KEY,is_active boolean,deleted_at timestamp)").Error)
-	require.NoError(t, db.Exec("INSERT INTO users VALUES('u',true,NULL)").Error)
 	_, started, err := repo.StartGitTask(t.Context(), latest.ID, "queued", 0)
 	require.NoError(t, err)
 	require.NoError(t, repo.FinishGitTask(t.Context(), latest.ID, "running", "failed", "submission_failed", started.Generation))
