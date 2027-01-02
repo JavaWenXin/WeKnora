@@ -188,7 +188,7 @@ func (r *DataSourceRepository) ApplyGitScope(ctx context.Context, original, upda
 			items[i].TaskID = task.ID
 		}
 		task.ScopeDigest = disableDigest(p, task, items)
-		if err := tx.Create(task).Error; err != nil {
+		if err := createGitTask(tx, ds, p, task); err != nil {
 			return err
 		}
 		if err := disableGitBatch(tx, ds, p, task.ID, rows, selected, items, "scope_removed"); err != nil {

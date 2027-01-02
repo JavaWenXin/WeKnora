@@ -42,7 +42,7 @@ func (r *DataSourceRepository) GitDisableSnapshot(ctx context.Context, id string
 
 func (r *DataSourceRepository) FailGitDisable(ctx context.Context, id string, generation int, reason string) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		res := tx.Model(&types.GitPreviewTask{}).Where("id=? AND publication_version=? AND generation=? AND status='queued'", id, types.GitDisableTaskVersion, generation).Update("status", "failed")
+		res := tx.Model(&types.GitPreviewTask{}).Where("id=? AND publication_version=? AND generation=? AND status='queued'", id, types.GitDisableTaskVersion, generation).Updates(gitTaskStatus("failed"))
 		if res.Error != nil || res.RowsAffected == 0 {
 			return res.Error
 		}
@@ -115,7 +115,7 @@ func (r *DataSourceRepository) ApplyGitDisable(ctx context.Context, p *types.Git
 		if err := validate(ds, rows, docs); err != nil {
 			return err
 		}
-		if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status='queued' AND generation=?", t.ID, t.Generation).Update("status", "completed")); err != nil {
+		if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status='queued' AND generation=?", t.ID, t.Generation).Updates(gitTaskStatus("completed"))); err != nil {
 			return err
 		}
 		for batch := range slices.Chunk(items, 400) {
@@ -186,10 +186,11 @@ func retryGitDisable(ctx context.Context, tx *gorm.DB, ds *types.DataSource, sco
 	if err := gitCAS(tx.Table("git_disable_items").Where("task_id=? AND status='failed'", t.ID).Updates(map[string]any{"status": "queued", "reason": ""})); err != nil {
 		return nil, err
 	}
-	if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status='failed' AND generation=?", t.ID, generation).Updates(map[string]any{"status": "queued", "generation": generation + 1})); err != nil {
+	if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status='failed' AND generation=?", t.ID, generation).Updates(map[string]any{"status": "queued", "finished_at": nil, "generation": generation + 1})); err != nil {
 		return nil, err
 	}
 	t.Status = "queued"
+	t.FinishedAt = nil
 	t.Generation++
 	return t, nil
 }

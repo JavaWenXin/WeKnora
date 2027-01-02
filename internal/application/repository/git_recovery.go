@@ -202,7 +202,7 @@ func (r *DataSourceRepository) ReserveGitRecoveries(ctx context.Context) ([]type
 					return tx.Model(&gitRecovery{}).Where("task_id=? AND (lease_until<=? OR lease_until IS NULL)", t.ID, now).Update("lease_until", now.Add(GitLeaseDuration)).Error
 				}
 			}
-			if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status=? AND generation=?", t.ID, t.Status, t.Generation).Updates(map[string]any{"generation": t.Generation + 1, "status": "queued"})); err != nil {
+			if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status=? AND generation=?", t.ID, t.Status, t.Generation).Updates(map[string]any{"generation": t.Generation + 1, "status": "queued", "finished_at": nil})); err != nil {
 				return err
 			}
 			var row gitRecovery
@@ -211,7 +211,7 @@ func (r *DataSourceRepository) ReserveGitRecoveries(ctx context.Context) ([]type
 				err = restoreGitCheckpoint(tx, t.ID)
 				if errors.Is(err, types.ErrGitPreviewInvalid) {
 					blocked = true
-					if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=?", t.ID).Update("status", "failed")); err != nil {
+					if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=?", t.ID).Updates(gitTaskStatus("failed"))); err != nil {
 						return err
 					}
 					return failGitResults(tx, t.ID, t.Generation+1, "task_invalid", []string{"queued"})

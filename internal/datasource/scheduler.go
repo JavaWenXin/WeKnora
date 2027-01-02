@@ -386,6 +386,15 @@ func (s *Scheduler) publishChange(action, dataSourceID string) {
 }
 
 func (s *Scheduler) cleanupSyncLogs() {
+	if store, ok := s.dsRepo.(interface {
+		CleanupGitHistory(context.Context, time.Time) error
+	}); ok {
+		gitCtx, cancelGit := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancelGit()
+		if err := store.CleanupGitHistory(gitCtx, time.Now().UTC()); err != nil {
+			logger.Warnf(gitCtx, "[Scheduler] git history retention failed: %v", err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := s.syncLogRepo.CleanupOldLogs(ctx, 30); err != nil {

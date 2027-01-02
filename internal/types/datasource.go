@@ -133,6 +133,7 @@ type DataSource struct {
 	TotalItemsSynced int64 `json:"total_items_synced" gorm:"-"`
 
 	// Latest sync log (not stored in DB, populated on query)
+	GitAlerts     []string `json:"-" gorm:"-"`
 	LatestSyncLog *SyncLog `json:"latest_sync_log" gorm:"-"`
 }
 

@@ -593,7 +593,9 @@ func gitTestMigrations(t *testing.T) ([]byte, error) {
 	d, e := os.ReadFile("../../../migrations/sqlite/000065_git_disable.up.sql")
 	require.NoError(t, e)
 	guard, e := os.ReadFile("../../../migrations/sqlite/000066_git_disable_approval.up.sql")
-	return bytes.Join([][]byte{a, b, c, d, guard}, []byte("\n")), e
+	require.NoError(t, e)
+	history, e := os.ReadFile("../../../migrations/sqlite/000067_git_task_history.up.sql")
+	return bytes.Join([][]byte{a, b, c, d, guard, history}, []byte("\n")), e
 }
 
 func TestGitPreviewPublicationIntent(t *testing.T) {

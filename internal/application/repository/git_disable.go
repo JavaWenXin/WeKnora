@@ -126,7 +126,7 @@ func (r *DataSourceRepository) ConsumeGitDisable(ctx context.Context, p *types.G
 			items[i].TaskID = task.ID
 		}
 		task.ScopeDigest = disableDigest(p, task, items)
-		if err := tx.Create(task).Error; err != nil {
+		if err := createGitTask(tx, ds, p, task); err != nil {
 			return err
 		}
 		res = tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(items, 90)
@@ -153,7 +153,11 @@ func (r *DataSourceRepository) ConsumeGitDisable(ctx context.Context, p *types.G
 
 func gitPublicationCount(tx *gorm.DB, p *types.GitPreview) (int64, error) {
 	var count int64
-	err := tx.Table("git_preview_tasks t").Joins("JOIN git_previews p ON p.id=t.preview_id").Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND t.publication_version=1", p.TenantID, p.KnowledgeBaseID, p.DataSourceID).Count(&count).Error
+	// 历史清理不能让旧预览的发布计数再次匹配。两个计数必须来自同一数据库快照。
+	err := tx.Raw(`SELECT (SELECT count(*) FROM git_preview_tasks t JOIN git_previews p ON p.id=t.preview_id
+ WHERE p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND t.publication_version=1)
+ + COALESCE((SELECT retired_count FROM git_retired_publications WHERE tenant_id=? AND knowledge_base_id=? AND data_source_id=?),0)`,
+		p.TenantID, p.KnowledgeBaseID, p.DataSourceID, p.TenantID, p.KnowledgeBaseID, p.DataSourceID).Scan(&count).Error
 	return count, err
 }
 

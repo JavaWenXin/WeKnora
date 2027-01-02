@@ -180,8 +180,19 @@ func (s *DataSourceService) ListDataSources(ctx context.Context, kbID string) ([
 			if ds.KnowledgeBaseID != kbID || checkGitAccess(ctx, ds, kb) != nil {
 				continue
 			}
+			if store, ok := s.dsRepo.(interface {
+				GitAlerts(context.Context, *types.DataSource) ([]string, error)
+			}); ok {
+				ds.GitAlerts, err = store.GitAlerts(ctx, ds)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 		visible = append(visible, ds)
+		if ds.Type == types.ConnectorTypeGitRepo {
+			continue
+		}
 		log, _ := s.syncLogRepo.FindLatest(ctx, ds.ID)
 		if log != nil {
 			ds.LatestSyncLog = log

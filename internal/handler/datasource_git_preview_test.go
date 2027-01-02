@@ -66,6 +66,15 @@ func (cache httpGitCache) WithManifest(ctx context.Context, tenant uint64, id st
 	return use(ctx, m)
 }
 
+func installGitHTTPFixture(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	for _, name := range []string{"000062_git_preview", "000063_git_publications", "000064_git_recovery", "000065_git_disable", "000066_git_disable_approval", "000067_git_task_history"} {
+		sql, err := os.ReadFile("../../migrations/sqlite/" + name + ".up.sql")
+		require.NoError(t, err)
+		require.NoError(t, db.Exec(string(sql)).Error)
+	}
+}
+
 func TestGitPreviewHTTP(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "git.db")), &gorm.Config{})
 	require.NoError(t, err)
@@ -75,15 +84,7 @@ func TestGitPreviewHTTP(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&types.DataSource{}, &types.TenantMember{}))
 	require.NoError(t, db.Exec(`CREATE TABLE knowledge_bases(id text PRIMARY KEY,tenant_id bigint,deleted_at timestamp)`).Error)
 	require.NoError(t, db.Exec(`INSERT INTO knowledge_bases VALUES (?,1,NULL)`, "kb").Error)
-	sql, err := os.ReadFile("../../migrations/sqlite/000062_git_preview.up.sql")
-	require.NoError(t, err)
-	require.NoError(t, db.Exec(string(sql)).Error)
-	sql, err = os.ReadFile("../../migrations/sqlite/000063_git_publications.up.sql")
-	require.NoError(t, err)
-	require.NoError(t, db.Exec(string(sql)).Error)
-	sql, err = os.ReadFile("../../migrations/sqlite/000064_git_recovery.up.sql")
-	require.NoError(t, err)
-	require.NoError(t, db.Exec(string(sql)).Error)
+	installGitHTTPFixture(t, db)
 	require.NoError(t, db.Exec(`CREATE TABLE knowledges(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,file_name text,file_hash text,channel text,metadata text,deleted_at timestamp,updated_at timestamp DEFAULT CURRENT_TIMESTAMP,parse_status text DEFAULT 'completed',pending_subtasks_count integer DEFAULT 0,enable_status text DEFAULT 'enabled')`).Error)
 	require.NoError(t, db.Exec(`CREATE TABLE chunks(id text PRIMARY KEY,tenant_id bigint,knowledge_base_id text,knowledge_id text,content_revision integer,deleted_at timestamp,index_status text DEFAULT 'ready',is_enabled boolean DEFAULT true)`).Error)
 	require.NoError(t, db.Exec("CREATE TABLE users(id text PRIMARY KEY,is_active boolean,deleted_at timestamp)").Error)
@@ -111,6 +112,7 @@ func TestGitPreviewHTTP(t *testing.T) {
 	r.POST(base+"/:previewID/disable", h.DisableGit)
 	r.GET(base+"/:previewID/task", h.GetGitTask)
 	r.POST(base+"/:previewID/task/retry", h.RetryGit)
+	r.GET("/datasource/:id/git/tasks", h.GitHistory)
 	r.GET("/datasource/:id/git/tasks/latest", h.GetGitTask)
 	r.POST("/datasource/:id/sync", h.ManualSync)
 	caller := types.Caller{TenantID: 1, UserID: "u", Role: types.TenantRoleAdmin}
@@ -187,6 +189,18 @@ func TestGitPreviewHTTP(t *testing.T) {
 	require.NotEmpty(t, automatic.PreviewID)
 	require.Contains(t, call("POST", "/git/reconcile", `{}`, 202), `"status":"queued"`)
 
+	call("GET", "/git/tasks?page_size=101", "", 400)
+	history := call("GET", "/git/tasks?page_size=1", "", 200)
+	require.Contains(t, history, automatic.PreviewID)
+	require.Contains(t, history, `"total":1`)
+	require.NotContains(t, history, "api_key_id")
+	require.NotContains(t, history, "scope_digest")
+	caller.UserID = "other"
+	require.Contains(t, call("GET", "/git/tasks", "", 200), `"total":0`)
+	caller.UserID = "u"
+	caller.Role = types.TenantRoleViewer
+	call("GET", "/git/tasks", "", 404)
+	caller.Role = types.TenantRoleAdmin
 	var latest types.GitTaskView
 	require.NoError(t, json.Unmarshal([]byte(call("GET", "/git/tasks/latest?page=2&page_size=1", "", 200)), &latest))
 	require.Equal(t, "queued", latest.Status)
@@ -204,6 +218,9 @@ func TestGitPreviewHTTP(t *testing.T) {
 	_, started, err := repo.StartGitTask(t.Context(), latest.ID, "queued", 0)
 	require.NoError(t, err)
 	require.NoError(t, repo.FinishGitTask(t.Context(), latest.ID, "running", "failed", "submission_failed", started.Generation))
+	history = call("GET", "/git/tasks", "", 200)
+	require.Contains(t, history, `"alerts":["conflict"]`)
+	require.Contains(t, history, `"results":{"failed":1,"skipped":1}`)
 	confirmNext := func() string {
 		t.Helper()
 		var next types.GitPreview

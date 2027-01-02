@@ -354,6 +354,7 @@ func RegisterDataSourceRoutes(
 		ds.PUT("/:id/git/sync-settings", g.Admin(), handler.ConfigureGitSync)
 		ds.POST("/:id/git/previews", g.Admin(), handler.PreviewGit)
 		ds.GET("/:id/git/previews/:previewID", g.Admin(), handler.GetGitPreview)
+		ds.GET("/:id/git/tasks", g.Admin(), handler.GitHistory)
 		ds.GET("/:id/git/tasks/latest", g.Admin(), handler.GetGitTask)
 		ds.GET("/:id/git/previews/:previewID/task", g.Admin(), handler.GetGitTask)
 		ds.POST("/:id/git/previews/:previewID/task/retry", g.Admin(), handler.RetryGit)

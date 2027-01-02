@@ -160,3 +160,8 @@ func TestGitScheduleResponse(t *testing.T) {
 	response := NewDataSourceResponses([]*types.DataSource{ds})[0]
 	assert.JSONEq(t, `{"checked_at":"2027-01-02T00:00:00Z","status":"checking","pending":true}`, string(response.LastSyncResult))
 }
+
+func TestGitRetryResponse(t *testing.T) {
+	ds := &types.DataSource{Type: types.ConnectorTypeGitRepo, LastSyncResult: types.JSON(`{"retry":{"key":42,"version":"private","user":"actor","target":"internal","at":"2027-01-02T00:00:00Z","count":2}}`)}
+	assert.JSONEq(t, `{"retry":{"at":"2027-01-02T00:00:00Z","count":2}}`, string(NewDataSourceResponse(ds).LastSyncResult))
+}
