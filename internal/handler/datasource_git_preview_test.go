@@ -75,12 +75,13 @@ func installGitHTTPFixture(t *testing.T, db *gorm.DB) {
 	}
 }
 
-func TestGitPreviewHTTP(t *testing.T) {
+func gitHTTPFixture(t *testing.T) (*gorm.DB, *gin.Engine, *types.Caller, func(string, string, string, int) string) {
+	t.Helper()
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "git.db")), &gorm.Config{})
 	require.NoError(t, err)
 	pool, err := db.DB()
 	require.NoError(t, err)
-	defer pool.Close()
+	t.Cleanup(func() { pool.Close() })
 	require.NoError(t, db.AutoMigrate(&types.DataSource{}, &types.TenantMember{}))
 	require.NoError(t, db.Exec(`CREATE TABLE knowledge_bases(id text PRIMARY KEY,tenant_id bigint,deleted_at timestamp)`).Error)
 	require.NoError(t, db.Exec(`INSERT INTO knowledge_bases VALUES (?,1,NULL)`, "kb").Error)
@@ -127,6 +128,49 @@ func TestGitPreviewHTTP(t *testing.T) {
 		require.NotContains(t, w.Body.String(), "repo_url")
 		return w.Body.String()
 	}
+	return db, r, &caller, call
+}
+
+const gitAutomaticPolicy = `{"branch":"main","snapshot_authorized":true,"policy":{"mode":"automatic","include":["**"]}}`
+
+func gitDisabledAuthorizerFixture(t *testing.T) (*gorm.DB, *types.Caller, func(string, string, string, int) string) {
+	t.Helper()
+	db, _, caller, call := gitHTTPFixture(t)
+	call("PUT", "/git/sync-settings", gitAutomaticPolicy, 200)
+	require.NoError(t, db.Exec("UPDATE users SET is_active=false WHERE id='u'").Error)
+	require.NoError(t, db.Exec("INSERT INTO users VALUES('other',true,NULL)").Error)
+	caller.UserID = "other"
+	caller.Role = types.TenantRoleOwner
+	return db, caller, call
+}
+
+func TestGitSyncPauseFailureHTTP(t *testing.T) {
+	db, _, call := gitDisabledAuthorizerFixture(t)
+	require.NoError(t, db.Exec(`CREATE TRIGGER fail_pause BEFORE UPDATE ON data_sources
+		WHEN NEW.error_message='git_authorization_failed' BEGIN SELECT RAISE(ABORT, 'pause failed'); END`).Error)
+	require.JSONEq(t, `{"error":"git_preview_failed"}`, call("POST", "/git/sync", `{}`, 500))
+}
+
+func TestGitSyncAuthorizationHTTP(t *testing.T) {
+	db, caller, call := gitDisabledAuthorizerFixture(t)
+	caller.TenantID = 2
+	require.JSONEq(t, `{"error":"git_preview_not_found"}`, call("POST", "/git/sync", `{}`, 404))
+	caller.TenantID = 1
+	require.JSONEq(t, `{"error":"git_authorization_failed"}`, call("POST", "/git/sync", `{}`, 409))
+	caller.Role = types.TenantRoleViewer
+	require.JSONEq(t, `{"error":"git_preview_not_found"}`, call("POST", "/git/sync", `{}`, 404))
+	caller.Role = types.TenantRoleOwner
+	require.NoError(t, db.Exec("UPDATE users SET is_active=false WHERE id='other'").Error)
+	require.JSONEq(t, `{"error":"git_preview_not_found"}`, call("POST", "/git/sync", `{}`, 404))
+	require.NoError(t, db.Exec("UPDATE users SET is_active=true WHERE id='other'").Error)
+	require.JSONEq(t, `{"error":"git_authorization_failed"}`, call("POST", "/git/sync", `{}`, 409))
+	call("PUT", "/git/sync-settings", gitAutomaticPolicy, 200)
+	call("POST", "/git/sync", `{}`, 202)
+}
+
+func TestGitPreviewHTTP(t *testing.T) {
+	db, r, caller, call := gitHTTPFixture(t)
+	repo := repository.NewDataSourceRepository(db).(*repository.DataSourceRepository)
 	call("POST", "/sync", "{}", 400)
 	call("POST", "/git/sync", `{"confirm_removal":true}`, 400)
 	require.Contains(t, call("POST", "/git/sync", `{}`, 202), `"status":"preview"`)
@@ -167,7 +211,7 @@ func TestGitPreviewHTTP(t *testing.T) {
 	start := make(chan struct{})
 	for range 2 {
 		req := withDSCtx(httptest.NewRequest("POST", "/datasource/s"+path+"/confirm", strings.NewReader(`{"confirm_removal":false}`)), 1)
-		req = req.WithContext(types.WithCaller(req.Context(), caller))
+		req = req.WithContext(types.WithCaller(req.Context(), *caller))
 		go func() { w := httptest.NewRecorder(); <-start; r.ServeHTTP(w, req); responses <- w }()
 	}
 	close(start)

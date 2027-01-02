@@ -379,6 +379,9 @@ async function run<T>(operation: NonNullable<typeof busy.value>, request: (curre
     if (accessLost($httpStatus, code)) {
       clearSource()
       error.value = 'unavailable'
+    } else if (code === 'git_authorization_failed') {
+      resetPreview()
+      error.value = 'authFailed'
     } else if ($httpStatus === 409 || code === 'git_preview_invalid') {
       resetPreview()
       error.value = 'invalidPreview'

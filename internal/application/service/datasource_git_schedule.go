@@ -54,9 +54,6 @@ func (s *DataSourceService) requestGitCheck(ctx context.Context, id string, forc
 	if err != nil {
 		return nil, err
 	}
-	if ds.ErrorMessage == repository.GitAuthorizationFailed {
-		return nil, datasource.ErrDataSourceNotFound
-	}
 	cfg, err := ds.ParseConfig()
 	if err != nil || ds.Type != types.ConnectorTypeGitRepo || cfg == nil {
 		return nil, datasource.ErrInvalidConfig
@@ -73,7 +70,13 @@ func (s *DataSourceService) requestGitCheck(ctx context.Context, id string, forc
 		return nil, datasource.ErrDataSourceNotFound
 	}
 	if err := store.CheckGitActor(ctx, ds, types.CallerFromContext(ctx).UserID, key.KeyID); err != nil {
+		if errors.Is(err, repository.ErrGitAuthorization) {
+			return nil, datasource.ErrDataSourceNotFound
+		}
 		return nil, err
+	}
+	if ds.ErrorMessage == repository.GitAuthorizationFailed {
+		return nil, types.ErrGitAuthorizationFailed
 	}
 	checks, err := store.ReserveGitChecks(ctx, time.Now(), id, force)
 	if err != nil {
@@ -115,6 +118,9 @@ func (s *DataSourceService) runGitCheck(ctx context.Context, store gitScheduleSt
 		reason = repository.GitAuthorizationFailed
 	}
 	finishErr := store.FinishGitCheck(context.WithoutCancel(ctx), check, reason)
+	if finishErr == nil && reason == repository.GitAuthorizationFailed && check.State.Trigger == "manual" {
+		return nil, types.ErrGitAuthorizationFailed
+	}
 	return task, errors.Join(err, finishErr)
 }
 

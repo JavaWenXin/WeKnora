@@ -55,9 +55,10 @@ async function runGit(ds: DataSource) {
     else if (result.status === 'queued' && !result.id) MessagePlugin.info(t('datasource.gitRepo.queued'))
     else openGitPreview(ds.id, result.status === 'preview' ? result.preview_id : '')
     await loadList(true)
-  } catch {
+  } catch (cause) {
     if (current()) {
-      MessagePlugin.error(t('datasource.syncFailed'))
+      const code = (cause as { error?: string })?.error
+      MessagePlugin.error(t(code === 'git_authorization_failed' ? 'datasource.gitRepo.authFailed' : 'datasource.syncFailed'))
       await loadList(true)
     }
   } finally {

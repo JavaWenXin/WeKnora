@@ -16,6 +16,8 @@ func gitPreviewError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, datasource.ErrDataSourceNotFound):
 		c.JSON(404, gin.H{"error": "git_preview_not_found"})
+	case errors.Is(err, types.ErrGitAuthorizationFailed):
+		c.JSON(http.StatusConflict, gin.H{"error": types.ErrGitAuthorizationFailed.Error()})
 	case errors.Is(err, types.ErrGitRemovalRequired):
 		c.JSON(409, gin.H{"error": "confirm_removal_required"})
 	case errors.Is(err, types.ErrGitPreviewInvalid):

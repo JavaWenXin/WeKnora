@@ -24,6 +24,7 @@ type GitSyncPolicy struct {
 
 const GitPreviewEntryLimit = 20000
 
+var ErrGitAuthorizationFailed = errors.New("git_authorization_failed")
 var ErrGitPreviewInvalid = errors.New("git preview is stale or incomplete")
 var ErrGitRemovalRequired = errors.New("pending disable requires explicit confirmation")
 
