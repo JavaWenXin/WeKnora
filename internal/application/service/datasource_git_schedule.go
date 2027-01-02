@@ -15,6 +15,7 @@ import (
 )
 
 type gitScheduleStore interface {
+	PauseGitAccess(context.Context, *types.DataSource) error
 	ReserveGitChecks(context.Context, time.Time, string, bool) ([]types.GitCheck, error)
 	FinishGitCheck(context.Context, types.GitCheck, string) error
 	CheckGitActor(context.Context, *types.DataSource, string, uint64) error
@@ -32,6 +33,10 @@ func (s *DataSourceService) CheckGitSchedules(ctx context.Context, now time.Time
 	}
 	done := make(chan error, len(checks))
 	for _, check := range checks {
+		if task := check.Publication; task != nil {
+			done <- s.enqueueGit(gitJob{ID: task.ID, Generation: task.Generation})
+			continue
+		}
 		go func() { _, err := s.runGitCheck(ctx, store, check); done <- err }()
 	}
 	for range checks {
@@ -48,6 +53,9 @@ func (s *DataSourceService) requestGitCheck(ctx context.Context, id string, forc
 	ds, err := s.readGitSource(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if ds.ErrorMessage == repository.GitAuthorizationFailed {
+		return nil, datasource.ErrDataSourceNotFound
 	}
 	cfg, err := ds.ParseConfig()
 	if err != nil || ds.Type != types.ConnectorTypeGitRepo || cfg == nil {
@@ -67,13 +75,6 @@ func (s *DataSourceService) requestGitCheck(ctx context.Context, id string, forc
 	if err := store.CheckGitActor(ctx, ds, types.CallerFromContext(ctx).UserID, key.KeyID); err != nil {
 		return nil, err
 	}
-	if cfg.GitSync == nil {
-		p, err := s.PreviewGit(ctx, id, []string{"**"}, nil)
-		if err != nil {
-			return nil, err
-		}
-		return &types.GitPreviewTask{PreviewID: p.ID, Status: "preview"}, nil
-	}
 	checks, err := store.ReserveGitChecks(ctx, time.Now(), id, force)
 	if err != nil {
 		return nil, err
@@ -84,6 +85,21 @@ func (s *DataSourceService) requestGitCheck(ctx context.Context, id string, forc
 	return s.runGitCheck(ctx, store, checks[0])
 }
 
+func (s *DataSourceService) gitSnapshotFailure(ctx context.Context, ds *types.DataSource, err error) error {
+	if ds == nil || !gitAccessLost(err) || ctx.Value(gitCheckKey{}) != nil {
+		return err
+	}
+	store, ok := s.dsRepo.(gitScheduleStore)
+	if !ok {
+		return err
+	}
+	return errors.Join(err, store.PauseGitAccess(context.WithoutCancel(ctx), ds))
+}
+
+func gitAccessLost(err error) bool {
+	return errors.Is(err, repository.ErrGitAuthorization) || errors.Is(err, transport.ErrAuthenticationRequired) || errors.Is(err, transport.ErrAuthorizationFailed)
+}
+
 func (s *DataSourceService) runGitCheck(ctx context.Context, store gitScheduleStore, check types.GitCheck) (*types.GitPreviewTask, error) {
 	ctx, cancel := context.WithTimeout(ctx, repository.GitCheckTimeout)
 	defer cancel()
@@ -92,8 +108,11 @@ func (s *DataSourceService) runGitCheck(ctx context.Context, store gitScheduleSt
 	if err != nil {
 		reason = "git_check_failed"
 	}
-	if errors.Is(err, repository.ErrGitAuthorization) || errors.Is(err, transport.ErrAuthenticationRequired) || errors.Is(err, transport.ErrAuthorizationFailed) {
-		reason = "git_authorization_failed"
+	if errors.Is(err, gitrepo.ErrTransport) || errors.Is(err, context.DeadlineExceeded) {
+		reason = "git_retry_pending"
+	}
+	if gitAccessLost(err) {
+		reason = repository.GitAuthorizationFailed
 	}
 	finishErr := store.FinishGitCheck(context.WithoutCancel(ctx), check, reason)
 	return task, errors.Join(err, finishErr)
@@ -139,9 +158,13 @@ func (s *DataSourceService) checkGitHead(ctx context.Context, store gitScheduleS
 	if err := s.authorizeGitSource(ctx, ds); err != nil {
 		return nil, err
 	}
-	sha, err := s.gitCache.ResolveHead(ctx, cfg)
-	if err != nil {
-		return nil, err
+	sha := check.Target
+	if sha == "" {
+		sha, err = s.gitCache.ResolveHead(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		check.Target = sha
 	}
 	if !validGitHash(sha) {
 		return nil, types.ErrGitPreviewInvalid
@@ -157,11 +180,25 @@ func (s *DataSourceService) checkGitHead(ctx context.Context, store gitScheduleS
 	if err := store.CheckGitActor(ctx, current, st.AuthorizedBy, 0); err != nil {
 		return nil, err
 	}
+	ctx = context.WithValue(ctx, gitCheckKey{}, *st)
+	if cfg.GitSync == nil {
+		if st.Trigger != "manual" {
+			return nil, datasource.ErrInvalidConfig
+		}
+		preview, err := s.PreviewGit(gitrepo.WithTargetCommit(ctx, sha), ds.ID, []string{"**"}, nil)
+		if err != nil {
+			return nil, err
+		}
+		if preview.SHA != sha || preview.ConfigVersion != version {
+			return nil, types.ErrGitPreviewInvalid
+		}
+		st.Status, st.PreviewID = "preview", preview.ID
+		return &types.GitPreviewTask{Status: "preview", PreviewID: preview.ID}, nil
+	}
 	if sha == st.SHA && version == st.Version && version != "" {
 		st.Status = "completed"
 		return &types.GitPreviewTask{Status: "unchanged"}, nil
 	}
-	ctx = context.WithValue(ctx, gitCheckKey{}, *st)
 	task, err := s.publishGitSnapshot(gitrepo.WithTargetCommit(ctx, sha), current, version, sha)
 	if err != nil {
 		return nil, err

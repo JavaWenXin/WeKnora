@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/application/repository"
@@ -88,7 +89,7 @@ func (r gitChunkKB) GetKnowledgeBaseByID(context.Context, string) (*types.Knowle
 }
 
 func TestGitPublishQueue(t *testing.T) {
-	for _, scenario := range []string{"disable_confirm", "disable_reselected", "disable_revoked", "disable_retry", "disable_rebuild", "disable_restore_failed", "disable_restore", "disable_changed", "disable_rename_failed", "third_generation", "third_paused", "third_mixed", "third_mixed_failed", "third_mixed_queries", "third_queries", "third_limit", "second_engine", "second_no_history", "second_multi", "second_busy", "second_key", "second_write_key", "second_unstarted", "second_root_key", "second_chain", "second_chain_revoke", "second_completion", "repreview_update", "repreview_update_changed", "retry_snapshot", "retry_enqueue", "retry_busy", "retry_busy_after", "retry_repreview", "retry_repreview_changed", "retry_repreview_edit", "retry_repreview_revoked", "target_snapshot", "target_moved", "target_changed", "target_modified_binding", "target_busy", "retry_update", "retry_edit", "retry_role", "retry_stale", "retry_edited_after", "edit_before_root", "subtask_stalled", "key_before_root", "index_stalled", "claim_transient", "recover_manual", "recover_long", "recover_queue", "recover_claim", "recover_transient", "recover_unstarted", "recover_legacy", "recover_tampered", "recover_submitted", "recover_processing", "recover_late", "recover_missing", "recover_done", "recover_revoked", "target_missing", "target_unhealthy", "delete_rollback", "question_auto", "question_regenerate_preview", "delete_all_preview", "delete_preview", "question_preview", "delete_write", "question_write", "question_complete", "clear_preview", "copy_preview", "copy_claim", "copy_write", "bounded", "success", "disabled", "disabled_write", "moved", "description", "auto_summary", "quota", "filename", "storage", "save_unknown", "tag", "tag_write", "auto_before", "auto_after", "auto_rollback", "auto_mixed", "auto_clear_write", "storage_update", "revoked", "empty", "edited", "version", "owner", "late", "failed", "updated", "automatic", "unchanged", "cross_repo", "key_wait", "key_revoked", "key_valid", "key_scoped", "index_pending", "missing_index"} {
+	for _, scenario := range []string{"disable_confirm", "disable_reselected", "disable_revoked", "disable_retry", "disable_rebuild", "disable_restore_failed", "disable_restore", "disable_changed", "disable_rename_failed", "third_generation", "third_paused", "third_mixed", "third_mixed_failed", "third_mixed_queries", "third_queries", "third_limit", "second_engine", "second_no_history", "second_multi", "second_busy", "second_key", "second_write_key", "second_unstarted", "second_root_key", "second_chain", "second_chain_revoke", "second_completion", "repreview_update", "repreview_update_changed", "retry_automatic", "retry_snapshot", "retry_enqueue", "retry_busy", "retry_busy_after", "retry_repreview", "retry_repreview_changed", "retry_repreview_edit", "retry_repreview_revoked", "target_snapshot", "target_moved", "target_changed", "target_modified_binding", "target_busy", "retry_update", "retry_edit", "retry_role", "retry_stale", "retry_edited_after", "edit_before_root", "subtask_stalled", "key_before_root", "index_stalled", "claim_transient", "recover_manual", "recover_long", "recover_queue", "recover_claim", "recover_transient", "recover_unstarted", "recover_legacy", "recover_tampered", "recover_submitted", "recover_processing", "recover_late", "recover_missing", "recover_done", "recover_revoked", "target_missing", "target_unhealthy", "delete_rollback", "question_auto", "question_regenerate_preview", "delete_all_preview", "delete_preview", "question_preview", "delete_write", "question_write", "question_complete", "clear_preview", "copy_preview", "copy_claim", "copy_write", "bounded", "success", "disabled", "disabled_write", "moved", "description", "auto_summary", "quota", "filename", "storage", "save_unknown", "tag", "tag_write", "auto_before", "auto_after", "auto_rollback", "auto_mixed", "auto_clear_write", "storage_update", "revoked", "empty", "edited", "version", "owner", "late", "failed", "updated", "automatic", "unchanged", "cross_repo", "key_wait", "key_revoked", "key_valid", "key_scoped", "index_pending", "missing_index"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, ctx := memberPreviewFixture(t)
 			db := f.db
@@ -513,6 +514,8 @@ func TestGitPublishQueue(t *testing.T) {
 					require.Equal(t, "processing", v.Results[0].Status)
 					require.Equal(t, "task_invalid", v.Results[0].Reason)
 					require.NoError(t, db.Exec("UPDATE tenant_api_keys SET revoked_at=NULL").Error)
+					_, err = s.ConfigureGitSync(ctx, f.ds.ID, types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "manual"}})
+					require.NoError(t, err)
 					require.NoError(t, db.Exec("UPDATE git_recovery SET lease_until='2000-01-01 00:00:00'").Error)
 					require.NoError(t, s.RecoverGitPublications(ctx))
 					process()
@@ -968,6 +971,8 @@ func TestGitPublishQueue(t *testing.T) {
 						require.NoError(t, s.RecoverGitPublications(ctx))
 						require.Empty(t, q)
 						require.NoError(t, db.Exec("UPDATE users SET is_active=true").Error)
+						_, err = s.ConfigureGitSync(ctx, f.ds.ID, types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "manual"}})
+						require.NoError(t, err)
 						require.NoError(t, db.Exec("UPDATE git_recovery SET lease_until='2000-01-01 00:00:00'").Error)
 						require.NoError(t, s.RecoverGitPublications(ctx))
 						require.Len(t, q, 1)
@@ -1129,6 +1134,16 @@ func TestGitPublishQueue(t *testing.T) {
 			if strings.HasPrefix(scenario, "retry_") && scenario != "retry_update" {
 				require.Equal(t, "native_failed", v.Results[0].Reason)
 				switch scenario {
+				case "retry_automatic":
+					require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now().Add(time.Minute)))
+					require.Len(t, q, 1)
+					require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+					view, err := s.GetGitTask(ctx, f.ds.ID, v.PreviewID, 1, 10)
+					require.NoError(t, err)
+					require.Equal(t, "processing", view.Status)
+					require.Equal(t, 2, view.Results[0].Attempt)
+					require.Equal(t, v.Results[0].KnowledgeID, view.Results[0].KnowledgeID)
+					return
 				case "retry_snapshot":
 					v = retryReadFailure(v, fmt.Errorf("synthetic snapshot error"))
 					retry(v, false)

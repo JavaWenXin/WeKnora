@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/application/repository"
 	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/require"
 )
@@ -232,4 +234,120 @@ func TestGitQueuedReconciliationSurvivesOrdinaryTriggers(t *testing.T) {
 	require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now()))
 	require.Len(t, q, 2)
 	require.EqualValues(t, 2, c.heads.Load())
+}
+
+func TestGitTransientCheckBackoff(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	c.resolve = func() (string, error) { return "", gitrepo.ErrTransport }
+	now := time.Now().Add(2 * time.Hour).Truncate(time.Hour)
+	require.Error(t, s.CheckGitSchedules(t.Context(), now))
+	for i, delay := range []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute} {
+		now = now.Add(delay)
+		require.NoError(t, s.CheckGitSchedules(t.Context(), now.Add(-time.Second)))
+		require.EqualValues(t, i+1, c.heads.Load())
+		restarted := *s
+		require.ErrorIs(t, restarted.CheckGitSchedules(t.Context(), now), gitrepo.ErrTransport)
+	}
+	require.NoError(t, s.CheckGitSchedules(t.Context(), now.Add(time.Minute)))
+	require.EqualValues(t, 4, c.heads.Load())
+	ds, err := s.GetDataSource(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Equal(t, "git_retry_exhausted", ds.ErrorMessage)
+	c.resolve = nil
+	_, err = s.SyncGitNow(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Len(t, q, 1)
+}
+
+func TestGitReauthorization(t *testing.T) {
+	for _, stage := range []string{"check", "worker", "read"} {
+		t.Run(stage, func(t *testing.T) {
+			s, f, ctx, c, q := scheduleFixture(t)
+			require.NoError(t, f.db.Exec("INSERT INTO users VALUES('next',true,NULL)").Error)
+			require.NoError(t, repository.NewTenantMemberRepository(f.db).Create(ctx, &types.TenantMember{TenantID: 1, UserID: "next", Role: types.TenantRoleAdmin}))
+			next := types.WithCaller(ctx, types.Caller{TenantID: 1, UserID: "next", Role: types.TenantRoleAdmin})
+			next = context.WithValue(next, types.UserIDContextKey, "next")
+			if stage == "check" {
+				c.resolve = func() (string, error) { return "", transport.ErrAuthenticationRequired }
+				require.Error(t, s.CheckGitSchedules(t.Context(), time.Now().Add(time.Hour)))
+			} else {
+				_, err := s.SyncGitNow(next, f.ds.ID)
+				require.NoError(t, err)
+				if stage == "worker" {
+					require.NoError(t, f.db.Exec("UPDATE users SET is_active=false WHERE id='u'").Error)
+				} else {
+					s.gitCache = &recoveryCache{previewCache: c.previewCache, readErr: transport.ErrAuthorizationFailed}
+				}
+				require.NoError(t, s.ProcessGitPublication(t.Context(), <-q))
+			}
+			ds, err := s.GetDataSource(next, f.ds.ID)
+			require.NoError(t, err)
+			require.Equal(t, "git_authorization_failed", ds.ErrorMessage)
+			require.Equal(t, "paused", ds.Status)
+			c.resolve = nil
+			s.gitCache = c
+			_, err = s.SyncGitNow(next, f.ds.ID)
+			require.Error(t, err)
+			require.Error(t, s.ResumeDataSource(next, f.ds.ID))
+			require.Empty(t, q)
+			policy, err := s.ConfigureGitSync(next, f.ds.ID, types.GitSyncSettings{SnapshotAuthorized: true, Branch: "main", Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"**"}}})
+			require.NoError(t, err)
+			require.Equal(t, "next", policy.AuthorizedBy)
+			ds, err = s.GetDataSource(next, f.ds.ID)
+			require.NoError(t, err)
+			require.Empty(t, ds.ErrorMessage)
+			require.Equal(t, "active", ds.Status)
+			require.Len(t, q, 1)
+		})
+	}
+}
+
+func TestGitManualCheckRetryOnlyPreviews(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	_, err := s.ConfigureGitSync(ctx, f.ds.ID, types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "manual"}})
+	require.NoError(t, err)
+	c.resolve = func() (string, error) { return "", gitrepo.ErrTransport }
+	_, err = s.SyncGitNow(ctx, f.ds.ID)
+	require.ErrorIs(t, err, gitrepo.ErrTransport)
+	c.resolve = nil
+	require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now().Add(time.Minute)))
+	ds, err := s.GetDataSource(ctx, f.ds.ID)
+	require.NoError(t, err)
+	var state types.GitCheckState
+	require.NoError(t, json.Unmarshal(ds.LastSyncResult, &state))
+	require.Equal(t, "preview", state.Status)
+	p, err := s.GetGitPreview(ctx, ds.ID, state.PreviewID)
+	require.NoError(t, err)
+	require.Equal(t, previewBlob, p.SHA)
+	require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now().Add(24*time.Hour)))
+	require.Empty(t, q)
+	require.EqualValues(t, 2, c.heads.Load())
+}
+
+func TestGitPreviewCredentialFailurePausesSource(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	c.err = transport.ErrAuthenticationRequired
+	_, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+	require.Error(t, err)
+	ds, err := s.GetDataSource(ctx, f.ds.ID)
+	require.NoError(t, err)
+	require.Equal(t, "git_authorization_failed", ds.ErrorMessage)
+	c.err = nil
+	_, err = s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+	require.Error(t, err)
+	require.Empty(t, q)
+}
+
+func TestGitPinnedCheckRetry(t *testing.T) {
+	s, f, ctx, c, q := scheduleFixture(t)
+	c.err = gitrepo.ErrTransport
+	_, err := s.SyncGitNow(ctx, f.ds.ID)
+	require.ErrorIs(t, err, gitrepo.ErrTransport)
+	c.err = nil
+	c.resolve = func() (string, error) { t.Fatal("retry resolved a different head"); return "", nil }
+	require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now().Add(time.Minute)))
+	require.Len(t, q, 1)
+	task, err := s.GetGitTask(ctx, f.ds.ID, "", 1, 10)
+	require.NoError(t, err)
+	require.Equal(t, previewBlob, task.SHA)
 }
