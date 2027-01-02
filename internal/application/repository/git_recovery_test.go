@@ -233,6 +233,7 @@ func TestGitG04UpdateRecovery(t *testing.T) {
 			t.Run(backend+"/"+state, func(t *testing.T) {
 				a, b := previewDatabase(t, backend)
 				require.NoError(t, a.db.Exec(`ALTER TABLE data_sources ADD COLUMN last_sync_at timestamp`).Error)
+				require.NoError(t, a.db.Exec(`ALTER TABLE data_sources ADD COLUMN last_sync_result text; ALTER TABLE data_sources ADD COLUMN status text; ALTER TABLE data_sources ADD COLUMN error_message text`).Error)
 				ctx := types.WithCaller(t.Context(), types.Caller{TenantID: 1, UserID: "user", Role: types.TenantRoleAdmin})
 				first, id := publicationTask(t, a, "src", "a.md", 1)
 				claim, err := a.ClaimGitPath(ctx, first, id, "a.md")

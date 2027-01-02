@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/datasource"
 	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -194,6 +195,9 @@ func (s *DataSourceService) computeGitSourcePreview(ctx context.Context, id stri
 		if err != nil {
 			return nil, err
 		}
+		if change == nil && source.current.ErrorMessage == repository.GitAuthorizationFailed {
+			return nil, datasource.ErrDataSourceNotFound
+		}
 		if change != nil {
 			if gitrepo.ConfigVersion(source.current, limit) != gitrepo.ConfigVersion(change.original, limit) {
 				return nil, types.ErrGitPreviewInvalid
@@ -218,6 +222,9 @@ func (s *DataSourceService) computeGitSourcePreview(ctx context.Context, id stri
 		return cfg, nil
 	}
 	m, err := s.gitCache.ReadManifest(ctx, source.tenant, id, load, rules, limit)
+	if err != nil && change == nil {
+		return nil, s.gitSnapshotFailure(ctx, source.current, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -501,7 +508,7 @@ func (s *DataSourceService) verifyGitSnapshot(ctx context.Context, id string, p 
 		return consumeErr
 	})
 	if err != nil && !errors.Is(err, errGitAlreadyConfirmed) {
-		return nil, false, err
+		return nil, false, s.gitSnapshotFailure(ctx, source.current, err)
 	}
 	if task == nil {
 		return nil, false, types.ErrGitPreviewInvalid

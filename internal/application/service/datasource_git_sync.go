@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/datasource"
 	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -140,6 +141,38 @@ func (s *DataSourceService) previewGitSettings(ctx context.Context, change *gitS
 	return p, nil
 }
 
+func (s *DataSourceService) verifyGitReauthorization(ctx context.Context, change *gitSettingsChange) error {
+	ds := change.original
+	store, ok := s.dsRepo.(gitScheduleStore)
+	if !ok || s.gitCache == nil {
+		return errGitBindings
+	}
+	key, scoped := types.TenantAPIKeyScopeFromContext(ctx)
+	if scoped && key.KeyID == 0 {
+		return datasource.ErrDataSourceNotFound
+	}
+	if err := store.CheckGitActor(ctx, ds, types.CallerFromContext(ctx).UserID, key.KeyID); err != nil {
+		return err
+	}
+	sha, err := s.gitCache.ResolveHead(ctx, change.config)
+	if err != nil {
+		return err
+	}
+	if !validGitHash(sha) {
+		return types.ErrGitPreviewInvalid
+	}
+	if change.config.GitSync == nil && !change.branchChanged {
+		original, err := ds.ParseConfig()
+		if err != nil {
+			return err
+		}
+		if original.GitSync == nil {
+			change.updated.Config = ds.Config
+		}
+	}
+	return nil
+}
+
 func (s *DataSourceService) ConfigureGitSync(ctx context.Context, id string, req types.GitSyncSettings) (*types.GitSyncPolicy, error) {
 	change, err := s.gitSettingsChange(ctx, id, req)
 	if err != nil {
@@ -164,6 +197,13 @@ func (s *DataSourceService) ConfigureGitSync(ctx context.Context, id string, req
 	}
 	ds := change.original
 	fields := []string{"config"}
+	reauthorize := ds.ErrorMessage == repository.GitAuthorizationFailed
+	if reauthorize {
+		if err := s.verifyGitReauthorization(ctx, change); err != nil {
+			return nil, err
+		}
+		fields = append(fields, "git_reauthorize")
+	}
 	if change.updated.Name != ds.Name {
 		fields = append(fields, "name")
 	}
@@ -171,7 +211,7 @@ func (s *DataSourceService) ConfigureGitSync(ctx context.Context, id string, req
 		return nil, err
 	}
 	recordKBActivity(ctx, s.audit, ds.TenantID, ds.KnowledgeBaseID, types.AuditActionDataSourceUpdated, "data_source", id, types.AuditOutcomeSuccess, map[string]any{"type": ds.Type, "changed_fields": append([]string{"git_sync"}, fields[1:]...)})
-	if change.branchChanged || change.rulesChanged {
+	if change.branchChanged || change.rulesChanged || reauthorize && change.config.GitSync != nil {
 		if _, _, err := s.ReconcileGit(ctx, id); err != nil {
 			return change.config.GitSync, types.ErrGitReconcileAfterSave
 		}

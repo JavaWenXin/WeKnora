@@ -333,6 +333,9 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			task = existing
 			return nil
 		}
+		if err := authorizeGitPolicy(ctx, tx, &ds, p); err != nil {
+			return err
+		}
 		if !reflect.DeepEqual(current, p) || !p.Confirmable || p.ZeroMatches || len(p.Changes) == 0 || validate == nil {
 			return types.ErrGitPreviewInvalid
 		}

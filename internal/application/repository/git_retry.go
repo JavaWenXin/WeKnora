@@ -9,6 +9,7 @@ import (
 
 	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/utils"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -46,47 +47,60 @@ func (r *DataSourceRepository) RetryGitResult(ctx context.Context, scope *types.
 		if err != nil {
 			return err
 		}
-		var row gitResultRow
-		if err := tx.Table("git_publish_results").Where("task_id=? AND ordinal=?", t.ID, ordinal).Take(&row).Error; err != nil {
+		if err := queueGitFileRetry(tx, ds, a, ordinal, nil); err != nil {
 			return err
 		}
-		if row.decode(t.ScopeDigest) != nil || !(row.CanRetry() || interruptedGit(row.GitPublishResult)) {
-			return types.ErrGitClaimInvalid
-		}
-		_, attempt, err := checkGitRetry(tx, ds, a, row.GitPublishResult, nil)
-		if err != nil {
-			return err
-		}
-		if row.RepairTarget() && row.Reason == row.GitChange.Reason && row.Attempt == 0 {
-			var recorded int64
-			if err := tx.Table("git_publish_attempts").Where("task_id=? AND ordinal=? AND status='failed' AND reason=?", t.ID, ordinal, row.Reason).Count(&recorded).Error; err != nil {
-				return err
-			}
-			if recorded == 0 {
-				if err := recordGitAttempt(tx, t.ID, ordinal); err != nil {
-					return err
-				}
-			}
-		}
-		status, reason := "queued", row.RetryReason()
-		if interruptedGit(row.GitPublishResult) {
-			status, reason = "submitted", ""
-		}
-		if err := gitCAS(tx.Model(&types.GitPublishResult{}).Where("task_id=? AND ordinal=? AND status=?", t.ID, ordinal, row.Status).Updates(map[string]any{"status": status, "attempt": attempt, "reason": reason})); err != nil {
-			return err
-		}
-		if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND generation=? AND status=?", t.ID, generation, t.Status).Updates(map[string]any{"generation": generation + 1, "status": "queued"})); err != nil {
-			return err
-		}
-		if err := acquireGitLease(tx, t.ID); err != nil {
-			return err
-		}
-		task = a.task
-		task.Generation++
-		task.Status = "queued"
-		return nil
+		task, err = queueGitRetry(tx, t)
+		return err
 	})
 	return task, err
+}
+
+func queueGitFileRetry(tx *gorm.DB, ds *types.DataSource, a *gitAuthorization, ordinal int, evidence *gitRetryEvidence) error {
+	t := a.task
+	var row gitResultRow
+	if err := tx.Table("git_publish_results").Where("task_id=? AND ordinal=?", t.ID, ordinal).Take(&row).Error; err != nil {
+		return err
+	}
+	if row.decode(t.ScopeDigest) != nil || !(row.CanRetry() || interruptedGit(row.GitPublishResult)) {
+		return types.ErrGitClaimInvalid
+	}
+	_, attempt, err := checkGitRetry(tx, ds, a, row.GitPublishResult, evidence)
+	if err != nil {
+		return err
+	}
+	if row.RepairTarget() && row.Reason == row.GitChange.Reason && row.Attempt == 0 {
+		var recorded int64
+		if err := tx.Table("git_publish_attempts").Where("task_id=? AND ordinal=? AND status='failed' AND reason=?", t.ID, ordinal, row.Reason).Count(&recorded).Error; err != nil {
+			return err
+		}
+		if recorded == 0 {
+			if err := recordGitAttempt(tx, t.ID, ordinal); err != nil {
+				return err
+			}
+		}
+	}
+	status, reason := "queued", row.RetryReason()
+	if interruptedGit(row.GitPublishResult) {
+		status, reason = "submitted", ""
+	}
+	if err := gitCAS(tx.Model(&types.GitPublishResult{}).Where("task_id=? AND ordinal=? AND status=?", t.ID, ordinal, row.Status).Updates(map[string]any{"status": status, "attempt": attempt, "reason": reason})); err != nil {
+		return err
+	}
+	return nil
+}
+
+func queueGitRetry(tx *gorm.DB, t *types.GitPreviewTask) (*types.GitPreviewTask, error) {
+	generation := t.Generation
+	if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND generation=? AND status=?", t.ID, generation, t.Status).Updates(map[string]any{"generation": generation + 1, "status": "queued"})); err != nil {
+		return nil, err
+	}
+	if err := acquireGitLease(tx, t.ID); err != nil {
+		return nil, err
+	}
+	t.Generation++
+	t.Status = "queued"
+	return t, nil
 }
 
 func authorizeGitRetry(ctx context.Context, tx *gorm.DB, ds *types.DataSource, t *types.GitPreviewTask) (*gitAuthorization, error) {
@@ -517,4 +531,106 @@ func verifyUnstartedGit(tx *gorm.DB, a *gitAuthorization, row types.GitPublishRe
 		return types.ErrGitClaimInvalid
 	}
 	return nil
+}
+
+func transientGitFiles(tx *gorm.DB, id string) *gorm.DB {
+	return tx.Table("git_publish_results").Where("task_id=? AND status='failed' AND reason IN ?", id, []string{"native_failed", "submission_failed"})
+}
+
+func finishGitRetry(tx *gorm.DB, id string, generation int, status string) error {
+	p, _, err := gitTaskHeader(tx.Where("t.id=?", id))
+	if err != nil {
+		return err
+	}
+	var ds types.DataSource
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND tenant_id=?", p.DataSourceID, p.TenantID).Take(&ds).Error; err != nil {
+		return err
+	}
+	var st types.GitCheckState
+	if len(ds.LastSyncResult) > 0 && json.Unmarshal(ds.LastSyncResult, &st) != nil {
+		return types.ErrGitClaimInvalid
+	}
+	if p.ConfigVersion != gitrepo.ConfigVersion(&ds, utils.GetMaxFileSize()) || ds.ErrorMessage == GitAuthorizationFailed {
+		return nil
+	}
+	if status == "completed" {
+		if st.TaskID != id {
+			return nil
+		}
+		st.Retry = nil
+		ds.ErrorMessage = ""
+		st.Status = status
+		return saveGitCheck(tx, &ds, st)
+	}
+	var count int64
+	if err := transientGitFiles(tx, id).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 && (st.Retry == nil || st.Retry.TaskID != id) {
+		return nil
+	}
+	if st.Retry != nil && st.Retry.TaskID != id {
+		st.Retry = nil
+	}
+	st.Status = status
+	st.TaskID = id
+	if count == 0 {
+		st.Retry = nil
+		ds.ErrorMessage = "git_check_failed"
+	} else {
+		ds.ErrorMessage = scheduleGitRetry(&st, time.Now(), types.GitRetry{TaskID: id, Generation: generation, User: p.UserID, Version: p.ConfigVersion})
+	}
+	return saveGitCheck(tx, &ds, st)
+}
+
+func reserveGitRetry(ctx context.Context, tx *gorm.DB, ds *types.DataSource, retry *types.GitRetry) (*types.GitPreviewTask, error) {
+	p, t, err := gitTaskHeader(tx.Where("t.id=? AND p.data_source_id=? AND p.tenant_id=? AND p.knowledge_base_id=?", retry.TaskID, ds.ID, ds.TenantID, ds.KnowledgeBaseID))
+	if err != nil {
+		return nil, err
+	}
+	if t.Generation != retry.Generation || (t.Status != "partial" && t.Status != "failed") {
+		return nil, nil
+	}
+	var newer int64
+	if err := tx.Table("git_preview_tasks t").Joins("JOIN git_previews p ON p.id=t.preview_id").Where("p.data_source_id=? AND t.created_at>? AND t.publication_version=1", ds.ID, t.CreatedAt).Count(&newer).Error; err != nil || newer > 0 {
+		return nil, err
+	}
+	ctx = types.WithCaller(ctx, types.Caller{UserID: p.UserID, TenantID: p.TenantID})
+	a, err := authorizeGitRetry(ctx, tx, ds, t)
+	if err != nil {
+		return nil, err
+	}
+	var ordinals []int
+	if err := transientGitFiles(tx, t.ID).Pluck("ordinal", &ordinals).Error; err != nil {
+		return nil, err
+	}
+	bindings, err := gitBindings(tx, ds)
+	if err != nil {
+		return nil, err
+	}
+	docs, err := gitDocuments(tx, ds.TenantID, ds.KnowledgeBaseID, preserveGitTags(ds))
+	if err != nil {
+		return nil, err
+	}
+	evidence := newGitRetryEvidence(bindings, docs)
+	evidence.lock = true
+	queued := false
+	for _, ordinal := range ordinals {
+		err := queueGitFileRetry(tx, ds, a, ordinal, evidence)
+		var conflict *types.GitConflictError
+		if errors.Is(err, ErrGitAuthorization) {
+			return nil, err
+		}
+		if errors.As(err, &conflict) || errors.Is(err, types.ErrGitClaimInvalid) || errors.Is(err, types.ErrGitProcessing) || errors.Is(err, types.ErrGitSourceOccupied) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		queued = true
+	}
+	if !queued {
+		return nil, nil
+	}
+	return queueGitRetry(tx, t)
 }

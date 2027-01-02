@@ -397,10 +397,31 @@ func authorizeGitTask(ctx context.Context, tx *gorm.DB, ds *types.DataSource, ta
 	if p.PublicationVersion != 1 {
 		return nil, types.ErrGitClaimInvalid
 	}
+	if err := authorizeGitPolicy(ctx, tx, ds, p); err != nil {
+		return nil, err
+	}
 	if err := authorizeGitActor(ctx, tx, ds, p, task.APIKeyID); err != nil {
 		return nil, err
 	}
 	return &gitAuthorization{p, task}, nil
+}
+
+const GitAuthorizationFailed = "git_authorization_failed"
+
+func authorizeGitPolicy(ctx context.Context, tx *gorm.DB, ds *types.DataSource, p *types.GitPreview) error {
+	if ds.ErrorMessage == GitAuthorizationFailed {
+		return errors.Join(ErrGitAuthorization, types.ErrGitClaimInvalid)
+	}
+	cfg, err := ds.ParseConfig()
+	if err != nil || cfg == nil {
+		return types.ErrGitClaimInvalid
+	}
+	if cfg.GitSync == nil || cfg.GitSync.AuthorizedBy == p.UserID {
+		return nil
+	}
+	owner := *p
+	owner.UserID = cfg.GitSync.AuthorizedBy
+	return authorizeGitActor(ctx, tx, ds, &owner, 0)
 }
 
 func authorizeGitActor(ctx context.Context, tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, keyID uint64) error {
