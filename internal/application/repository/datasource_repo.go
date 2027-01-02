@@ -520,6 +520,8 @@ func (r *DataSourceRepository) PatchSyncSettings(
 		Where("id = ? AND tenant_id = ?", ds.ID, ds.TenantID)
 	for _, field := range fields {
 		switch field {
+		case "name":
+			values[field] = ds.Name
 		case "sync_schedule":
 			values[field] = ds.SyncSchedule
 		case "sync_mode":

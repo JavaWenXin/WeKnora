@@ -39,6 +39,11 @@ func (r *knowledgeRepository) ReplaceKnowledge(
 		if err := repo.insertKnowledge(ctx, after); err != nil {
 			return err
 		}
+		if after.Channel == types.ConnectorTypeGitRepo {
+			// 读取旧文档持锁期间的标签，避免覆盖文件下载期间的管理操作。
+			return tx.Exec(`INSERT INTO knowledge_tag_relations(knowledge_id,tag_id,created_at)
+ SELECT ?,tag_id,created_at FROM knowledge_tag_relations WHERE knowledge_id=?`, after.ID, before.ID).Error
+		}
 		if len(tagIDs) > 0 {
 			return repo.SetKnowledgeTags(ctx, after.ID, tagIDs)
 		}

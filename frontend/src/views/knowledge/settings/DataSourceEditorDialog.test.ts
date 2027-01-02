@@ -1501,7 +1501,8 @@ test('Git branch switch requires a fresh preview and explicit consent before sav
     assert.equal(f.calls.length, 1)
     f.vm.gitBranchConfirmed = true
     await f.vm.handleDrawerConfirm()
-    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync', 'updateDataSource'])
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
+    assert.equal(f.calls[1].args[1].name, 'Renamed')
     assert.equal(f.calls[1].args[1].preview_id, 'reviewed')
   } finally { f.close() }
 })
@@ -1534,5 +1535,21 @@ test('changing sessions after saving a Git source does not start publication', a
     f.session.active = false
     await pending
     assert.deepEqual(f.calls.map(c => c.method), ['createDataSource'])
+  } finally { f.close() }
+})
+
+test('Git scope edit shows impact before saving and starts one reconciliation', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    f.props.dataSource.config.git_sync = { mode: 'automatic', include: ['docs/'], exclude: [] }
+    f.vm.gitAutomatic = true
+    f.vm.gitInclude = '**'
+    f.vm.form.config.settings.snapshot_authorized = true
+    await f.vm.handleDrawerConfirm()
+    assert.equal(f.calls.length, 0)
+    await f.vm.previewGitBranch()
+    assert.equal(f.vm.gitBranchPreview.counts.added, 2)
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
   } finally { f.close() }
 })

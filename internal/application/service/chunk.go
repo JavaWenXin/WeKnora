@@ -261,23 +261,17 @@ func (s *chunkService) ListImagesByKnowledgeBaseID(
 
 	// Resolve the human-readable name of each source knowledge item in one
 	// batch so the viewer can show "来源" without a per-image round trip.
-	sourceNames := resolveImageAssetSourceNames(ctx, s, tenantID, assets)
-	for i := range assets {
-		assets[i].SourceName = sourceNames[assets[i].KnowledgeID]
-	}
+	resolveImageAssetSources(ctx, s, tenantID, assets)
 	return types.NewPageResult(total, page, assets), nil
 }
 
-// resolveImageAssetSourceNames maps each distinct KnowledgeID among the assets
-// to its knowledge item's display name. Missing items (deleted) simply yield an
-// empty name, and the UI falls back to the raw KnowledgeID.
-func resolveImageAssetSourceNames(
+func resolveImageAssetSources(
 	ctx context.Context,
 	s *chunkService,
 	tenantID uint64,
 	assets []types.ImageAsset,
-) map[string]string {
-	names := make(map[string]string)
+) {
+	sources := make(map[string]*types.Knowledge)
 	ids := make([]string, 0, len(assets))
 	seenID := make(map[string]bool)
 	for _, a := range assets {
@@ -288,7 +282,7 @@ func resolveImageAssetSourceNames(
 		ids = append(ids, a.KnowledgeID)
 	}
 	if len(ids) == 0 || s.knowledgeRepo == nil {
-		return names
+		return
 	}
 	items, err := s.knowledgeRepo.GetKnowledgeBatch(ctx, tenantID, ids)
 	if err != nil {
@@ -296,12 +290,17 @@ func resolveImageAssetSourceNames(
 			"knowledge_ids": ids,
 			"error":         err.Error(),
 		}, "failed to resolve image source names")
-		return names
+		return
 	}
 	for _, item := range items {
-		names[item.ID] = item.Title
+		sources[item.ID] = item
 	}
-	return names
+	for i := range assets {
+		if doc := sources[assets[i].KnowledgeID]; doc != nil {
+			assets[i].SourceName = doc.Title
+			assets[i].BodyReadOnly = doc.Channel == types.ConnectorTypeGitRepo
+		}
+	}
 }
 
 // updateChunk updates a chunk
@@ -370,6 +369,9 @@ func (s *chunkService) DeleteChunk(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	if knowledge.Channel == types.ConnectorTypeGitRepo {
+		return gitReadOnlyError()
+	}
 	tenantID := types.MustTenantIDFromContext(ctx)
 	err = s.chunkRepository.DeleteChunk(repository.WithManualChunkEdit(ctx, knowledge), tenantID, id)
 	if err != nil {
@@ -430,6 +432,9 @@ func (s *chunkService) DeleteChunksByKnowledgeID(ctx context.Context, knowledgeI
 	docs, err := loadKnowledgeWriteBatch(ctx, s.knowledgeRepo, s.kbRepository, []string{knowledgeID})
 	if err != nil {
 		return err
+	}
+	if docs[0].Channel == types.ConnectorTypeGitRepo {
+		return gitReadOnlyError()
 	}
 	logger.Info(ctx, "Start deleting all chunks by knowledge ID")
 	logger.Infof(ctx, "Knowledge ID: %s", knowledgeID)
@@ -502,9 +507,12 @@ func (s *chunkService) ListChunkByParentID(
 func (s *chunkService) UpdateDocumentChunk(
 	ctx context.Context, chunkID string, content *string, isEnabled *bool, expectedRevision *int,
 ) (*types.Chunk, error) {
-	chunk, _, err := s.writableChunk(ctx, chunkID)
+	chunk, knowledge, err := s.writableChunk(ctx, chunkID)
 	if err != nil {
 		return nil, err
+	}
+	if knowledge.Channel == types.ConnectorTypeGitRepo && content != nil {
+		return nil, gitReadOnlyError()
 	}
 	imageText := chunk.ChunkType == types.ChunkTypeImageOCR || chunk.ChunkType == types.ChunkTypeImageCaption
 	if chunk.ChunkType != types.ChunkTypeText && !imageText {

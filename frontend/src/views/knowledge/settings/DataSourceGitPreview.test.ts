@@ -183,7 +183,7 @@ test('pending disable requires separate consent, guards duplicate clicks and sho
   await nextTick()
   assert.match(ui.text(), /task-1/)
   assert.match(ui.text(), /pendingTask/)
-  assert.equal(ui.control('t-button', 1), undefined)
+  assert.equal(ui.control('t-button', 1), ui.button('reconcile'))
   assert.deepEqual(calls, [['s', 'p', true, true]])
 })
 
@@ -371,7 +371,7 @@ test('only a manual name conflict allows separate creation and requires a new ex
   await ui.click()
   await nextTick()
   assert.match(ui.text(), /createSeparate/)
-  assert.equal(ui.control('t-button', 3), undefined)
+  assert.equal(ui.control('t-button', 3), ui.button('reconcile'))
   await ui.click(1)
   await nextTick()
   assert.deepEqual(JSON.parse(JSON.stringify(previews[1])), ['s', ['**'], [], ['a.md']])
@@ -1102,4 +1102,11 @@ test('automatic Git sources run the saved scope and open the publication task', 
   await nextTick()
   assert.equal(sync.mock.callCount(), 1)
   assert.equal(ui.control('./DataSourceGitPreview.vue')['source-id'], 'git')
+})
+
+test('manual reconciliation displays the complete snapshot without publishing', async t => {
+  const ui = mount(t, { reconcileGit: async () => ({ ...preview('full'), include: ['**'], exclude: [] }) })
+  await ui.button('reconcile').onClick()
+  await nextTick()
+  assert.match(ui.text(), /sha-full/)
 })

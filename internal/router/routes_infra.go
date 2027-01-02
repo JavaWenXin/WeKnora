@@ -349,6 +349,7 @@ func RegisterDataSourceRoutes(
 		ds.POST("/:id/resource-ancestors", g.Admin(), handler.ResolveResourceAncestors)
 
 		ds.POST("/:id/git/sync-settings/preview", g.Admin(), handler.PreviewGitSettings)
+		ds.POST("/:id/git/reconcile", g.Admin(), handler.ReconcileGit)
 		ds.POST("/:id/git/sync", g.Admin(), handler.SyncGitNow)
 		ds.PUT("/:id/git/sync-settings", g.Admin(), handler.ConfigureGitSync)
 		ds.POST("/:id/git/previews", g.Admin(), handler.PreviewGit)

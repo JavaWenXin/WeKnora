@@ -404,6 +404,11 @@ export default {
     isRequired: 'は必須です',
     credentialsLabel: '認証情報',
     gitRepo: {
+      bodyReadOnly: 'Git（読み取り専用）',
+      reconcile: '再照合',
+      reconcileAuto: '保存した範囲を確認し、変更を公開します。',
+      reconcileManual: '公開前にブランチ全体をプレビューします。',
+      scopeHint: '追加件数を確認してください。保存後すぐに再照合します。',
       automatic: '自動同期',
       saveRun: '保存して今すぐ同期',
       started: 'Git 公開タスクを送信しました',
