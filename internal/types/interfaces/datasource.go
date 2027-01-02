@@ -10,6 +10,7 @@ import (
 // DataSourceService defines the interface for data source management operations
 type DataSourceService interface {
 	PreviewGitSettings(context.Context, string, types.GitSyncSettings) (*types.GitPreview, error)
+	ReconcileGit(context.Context, string) (*types.GitPreview, *types.GitPreviewTask, error)
 	SyncGitNow(context.Context, string) (*types.GitPreviewTask, error)
 	ConfigureGitSync(context.Context, string, types.GitSyncSettings) (*types.GitSyncPolicy, error)
 	DisableGit(context.Context, string, string, []string) (*types.GitPreviewTask, error)

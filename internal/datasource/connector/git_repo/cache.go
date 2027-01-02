@@ -80,9 +80,11 @@ func (c *SnapshotCache) WithSnapshot(ctx context.Context, tenant uint64, source 
 }
 
 type ManifestResult struct {
-	SHA       string
-	Entries   []Entry
-	Unmatched UnmatchedRules
+	Parents    []string
+	RootCommit bool
+	SHA        string
+	Entries    []Entry
+	Unmatched  UnmatchedRules
 }
 
 func (c *SnapshotCache) ReadManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *Rules, limit int64) (ManifestResult, error) {
@@ -105,6 +107,7 @@ func (c *SnapshotCache) WithManifest(ctx context.Context, tenant uint64, source 
 			return err
 		}
 		result = ManifestResult{SHA: s.head.String(), Entries: entries, Unmatched: missing}
+		result.Parents, result.RootCommit = commitParents(objects.objects[s.head].data)
 		return nil
 	}, func(ctx context.Context, _, _ string) error { return use(ctx, result) })
 }

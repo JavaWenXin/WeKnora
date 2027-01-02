@@ -67,6 +67,11 @@ func (r *DataSourceRepository) SaveGitPreview(ctx context.Context, p *types.GitP
 		}
 		p.PublicationCount = count
 	}
+	if p.Automatic {
+		if err := recordGitHistory(r.db.WithContext(ctx), p); err != nil {
+			return err
+		}
+	}
 	payload, err := json.Marshal(p)
 	if err != nil {
 		return err
@@ -331,7 +336,7 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 		if !reflect.DeepEqual(current, p) || !p.Confirmable || p.ZeroMatches || len(p.Changes) == 0 || validate == nil {
 			return types.ErrGitPreviewInvalid
 		}
-		if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval {
+		if p.Counts[types.GitPendingDisable] > 0 && !confirmRemoval && !p.Automatic {
 			return types.ErrGitRemovalRequired
 		}
 		rows, err := gitBindings(tx, &ds)

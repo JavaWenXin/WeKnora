@@ -12,7 +12,7 @@ const gitExpiredNativeFailure = `r.status='failed' AND r.reason IN ('native_fail
  AND EXISTS (SELECT 1 FROM git_publish_results lost WHERE lost.task_id=r.task_id AND lost.status='failed' AND lost.reason='preview_required')`
 
 func gitPreviewDocuments(ctx context.Context, tx *gorm.DB, ds *types.DataSource, bindings []types.GitBinding) (types.GitDocuments, error) {
-	docs, err := gitDocuments(tx, ds.TenantID, ds.KnowledgeBaseID)
+	docs, err := gitDocuments(tx, ds.TenantID, ds.KnowledgeBaseID, preserveGitTags(ds))
 	if err != nil || len(docs.External) == 0 {
 		return docs, err
 	}

@@ -6,6 +6,7 @@ import (
 )
 
 type GitSyncSettings struct {
+	Name               string        `json:"name,omitempty"`
 	PreviewID          string        `json:"preview_id,omitempty"`
 	Branch             string        `json:"branch"`
 	SnapshotAuthorized bool          `json:"snapshot_authorized"`
@@ -111,6 +112,7 @@ const (
 	GitSkipped        = "skipped"
 )
 
+var ErrGitReconcileAfterSave = errors.New("git settings saved but reconciliation failed")
 var ErrGitSourceOccupied = errors.New("git source has active bindings or publication intents")
 var ErrGitNativeFailed = errors.New("git native processing failed")
 var ErrGitProcessing = errors.New("git native processing incomplete")
@@ -169,14 +171,24 @@ type GitChange struct {
 	BindingVersion uint64 `json:"binding_version,omitempty"`
 }
 
+type GitCommit struct {
+	SHA     string   `json:"sha"`
+	Parents []string `json:"parents,omitempty"`
+	Root    bool     `json:"root,omitempty"`
+}
+
 type GitPreview struct {
-	PublicationCount    int64     `json:"publication_count,omitempty"`
-	DisableVersion      int       `json:"disable_version,omitempty"`
-	ExecutionGeneration int       `json:"-" gorm:"-"`
-	PublicationVersion  int       `json:"publication_version,omitempty"`
-	CreateSeparate      []string  `json:"create_separate,omitempty"`
-	ID                  string    `json:"id"`
-	ExpiresAt           time.Time `json:"expires_at"`
+	BranchScope         string      `json:"branch_scope,omitempty"`
+	History             []GitCommit `json:"history,omitempty"`
+	RewrittenFrom       string      `json:"rewritten_from,omitempty"`
+	Automatic           bool        `json:"automatic,omitempty"`
+	PublicationCount    int64       `json:"publication_count,omitempty"`
+	DisableVersion      int         `json:"disable_version,omitempty"`
+	ExecutionGeneration int         `json:"-" gorm:"-"`
+	PublicationVersion  int         `json:"publication_version,omitempty"`
+	CreateSeparate      []string    `json:"create_separate,omitempty"`
+	ID                  string      `json:"id"`
+	ExpiresAt           time.Time   `json:"expires_at"`
 
 	TenantID         uint64         `json:"-"`
 	UserID           string         `json:"-"`

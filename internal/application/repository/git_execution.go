@@ -283,7 +283,7 @@ func guardGitWrite(ctx context.Context, tx *gorm.DB, before, after *types.Knowle
 		if current.Channel != types.ConnectorTypeGitRepo || !current.UpdatedAt.Equal(w.TargetUpdatedAt) {
 			return types.ErrGitClaimInvalid
 		}
-		if err := checkGitManualEdits(tx, target); err != nil {
+		if err := checkGitManualEdits(tx, target, preserveGitTags(ds)); err != nil {
 			return err
 		}
 		if err := lockGitChunks(tx, w.TenantID, w.KnowledgeBaseID, target, false); err != nil {
@@ -305,7 +305,7 @@ func guardGitWrite(ctx context.Context, tx *gorm.DB, before, after *types.Knowle
 		return err
 	}
 	b.IntentID = ""
-	docs, err := gitDocuments(tx.Where("file_name=? OR file_hash=? OR id=? OR CAST(metadata AS TEXT) LIKE ?", after.FileName, after.FileHash, w.KnowledgeID, "%"+w.ExternalID+"%"), w.TenantID, w.KnowledgeBaseID)
+	docs, err := gitDocuments(tx.Where("file_name=? OR file_hash=? OR id=? OR CAST(metadata AS TEXT) LIKE ?", after.FileName, after.FileHash, w.KnowledgeID, "%"+w.ExternalID+"%"), w.TenantID, w.KnowledgeBaseID, preserveGitTags(ds))
 	if err != nil {
 		return err
 	}
@@ -336,12 +336,12 @@ func gitDocumentResult(tx *gorm.DB, id string) *gorm.DB {
 	return tx.Model(&types.GitPublishResult{}).Where("knowledge_id=? AND knowledge_id<>'' AND intent_id<>''", id)
 }
 
-func checkGitManualEdits(tx *gorm.DB, id string) error {
+func checkGitManualEdits(tx *gorm.DB, id string, preserveTags bool) error {
 	var result struct{ TagsManuallyEdited, ChunksManuallyEdited bool }
-	if err := gitDocumentResult(tx, id).Select("tags_manually_edited,chunks_manually_edited").Order("tags_manually_edited DESC,chunks_manually_edited DESC").Take(&result).Error; err != nil {
+	if err := gitDocumentResult(tx, id).Select("tags_manually_edited,chunks_manually_edited").Order("chunks_manually_edited DESC,tags_manually_edited DESC").Take(&result).Error; err != nil {
 		return err
 	}
-	if result.TagsManuallyEdited || result.ChunksManuallyEdited {
+	if result.TagsManuallyEdited && !preserveTags || result.ChunksManuallyEdited {
 		return &types.GitConflictError{Reason: "manually_modified"}
 	}
 	return nil
@@ -377,11 +377,11 @@ func lockGitChunks(tx *gorm.DB, tenant uint64, kb, id string, indexed bool) erro
 	return nil
 }
 
-func checkGitDocumentEdits(tx *gorm.DB, k *types.Knowledge) error {
+func checkGitDocumentEdits(tx *gorm.DB, k *types.Knowledge, preserveTags bool) error {
 	if err := checkGitDocumentProperties(k); err != nil {
 		return err
 	}
-	return checkGitManualEdits(tx, k.ID)
+	return checkGitManualEdits(tx, k.ID, preserveTags)
 }
 
 func checkGitDocumentProperties(k *types.Knowledge) error {
@@ -394,7 +394,7 @@ func checkGitDocumentProperties(k *types.Knowledge) error {
 	return nil
 }
 
-func verifyGitProcessing(tx *gorm.DB, pub gitPublication, id string) error {
+func verifyGitProcessing(tx *gorm.DB, pub gitPublication, id string, preserveTags bool) error {
 	if err := lockParseAttempt(tx, id); err != nil {
 		return err
 	}
@@ -414,7 +414,7 @@ func verifyGitProcessing(tx *gorm.DB, pub gitPublication, id string) error {
 			return err
 		}
 	}
-	if err := checkGitDocumentEdits(tx, &k); err != nil {
+	if err := checkGitDocumentEdits(tx, &k, preserveTags); err != nil {
 		return err
 	}
 	var root, embedding types.KnowledgeProcessingSpan

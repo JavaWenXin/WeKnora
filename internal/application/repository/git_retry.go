@@ -163,7 +163,7 @@ func (r *DataSourceRepository) MarkGitRetries(ctx context.Context, ds *types.Dat
 			if err != nil {
 				return
 			}
-			docs, err := gitDocuments(tx, ds.TenantID, ds.KnowledgeBaseID)
+			docs, err := gitDocuments(tx, ds.TenantID, ds.KnowledgeBaseID, preserveGitTags(ds))
 			if err != nil {
 				return
 			}
@@ -215,7 +215,7 @@ func checkGitRetry(tx *gorm.DB, ds *types.DataSource, a *gitAuthorization, row t
 				return pub, 0, types.ErrGitClaimInvalid
 			}
 		}
-		return pub, 0, verifyUnstartedGit(tx, a, row, nil)
+		return pub, 0, verifyUnstartedGit(tx, a, row, nil, preserveGitTags(ds))
 	}
 	lock := evidence == nil || evidence.lock
 	var b types.GitBinding
@@ -239,12 +239,12 @@ func checkGitRetry(tx *gorm.DB, ds *types.DataSource, a *gitAuthorization, row t
 		return pub, 0, types.ErrGitClaimInvalid
 	}
 	if b.KnowledgeID != "" {
-		if err := checkGitManualEdits(tx, b.KnowledgeID); err != nil {
+		if err := checkGitManualEdits(tx, b.KnowledgeID, preserveGitTags(ds)); err != nil {
 			return pub, 0, err
 		}
 	}
 	if evidence == nil {
-		docs, err = gitDocuments(tx.Where("file_name=? OR file_hash=? OR id IN ? OR CAST(metadata AS TEXT) LIKE ?", path.Base(c.Path), c.FileHash, []string{b.KnowledgeID, row.KnowledgeID}, "%"+external+"%"), ds.TenantID, ds.KnowledgeBaseID)
+		docs, err = gitDocuments(tx.Where("file_name=? OR file_hash=? OR id IN ? OR CAST(metadata AS TEXT) LIKE ?", path.Base(c.Path), c.FileHash, []string{b.KnowledgeID, row.KnowledgeID}, "%"+external+"%"), ds.TenantID, ds.KnowledgeBaseID, preserveGitTags(ds))
 		if err != nil {
 			return pub, 0, err
 		}
@@ -320,7 +320,7 @@ func gitRetryDocument(tx *gorm.DB, ds *types.DataSource, id string, lock bool) (
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND tenant_id=? AND knowledge_base_id=?", id, ds.TenantID, ds.KnowledgeBaseID).Take(&k).Error; err != nil {
 		return k, root, err
 	}
-	if err := checkGitDocumentEdits(tx, &k); err != nil {
+	if err := checkGitDocumentEdits(tx, &k, preserveGitTags(ds)); err != nil {
 		return k, root, err
 	}
 	if err := lockGitChunks(tx, ds.TenantID, ds.KnowledgeBaseID, k.ID, false); err != nil {
@@ -485,7 +485,7 @@ func interruptedGit(row types.GitPublishResult) bool {
 	return row.Status == "uncertain" && row.Reason == "completion_unverified" && row.Attempt == 0 && row.IntentID != "" && row.KnowledgeID != "" && (row.Kind == types.GitAdded || row.Kind == types.GitUpdated || row.RepairTarget())
 }
 
-func verifyUnstartedGit(tx *gorm.DB, a *gitAuthorization, row types.GitPublishResult, expected *types.Knowledge) error {
+func verifyUnstartedGit(tx *gorm.DB, a *gitAuthorization, row types.GitPublishResult, expected *types.Knowledge, preserveTags bool) error {
 	var pub gitPublication
 	if err := tx.Where("tenant_id=? AND knowledge_base_id=? AND data_source_id=? AND task_id=? AND intent_id=? AND external_id=? AND knowledge_id=?", a.TenantID, a.KnowledgeBaseID, a.DataSourceID, a.task.ID, row.IntentID, row.ExternalID, row.PreviousID).Take(&pub).Error; err != nil {
 		return err
@@ -503,7 +503,7 @@ func verifyUnstartedGit(tx *gorm.DB, a *gitAuthorization, row types.GitPublishRe
 	if expected != nil && (!expected.UpdatedAt.Equal(k.UpdatedAt) || expected.FilePath != k.FilePath || expected.FileHash != k.FileHash || expected.FileName != k.FileName || expected.FileType != k.FileType) {
 		return types.ErrGitClaimInvalid
 	}
-	if err := checkGitDocumentEdits(tx, &k); err != nil {
+	if err := checkGitDocumentEdits(tx, &k, preserveTags); err != nil {
 		return err
 	}
 	var submitted struct{ RecordedAt time.Time }

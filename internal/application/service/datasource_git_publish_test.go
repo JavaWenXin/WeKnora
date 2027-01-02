@@ -40,7 +40,7 @@ func (c *confirmedCache) ReadConfirmed(ctx context.Context, tenant uint64, id st
 	if c.readErr != nil {
 		return nil, c.readErr
 	}
-	if err != nil || tenant != 1 || (sha != previewBlob && sha != c.head) || len(selected) == 0 || limit <= 0 {
+	if err != nil || tenant != 1 && tenant != 7 || (sha != previewBlob && sha != c.head) || len(selected) == 0 || limit <= 0 {
 		return nil, types.ErrGitPreviewInvalid
 	}
 	files := make(map[string][]byte, len(selected))
@@ -998,11 +998,16 @@ func TestGitPublishQueue(t *testing.T) {
 					return
 				}
 				if scenario == "delete_all_preview" {
-					require.NoError(t, chunks.DeleteChunksByKnowledgeID(granted, id))
+					require.ErrorContains(t, chunks.DeleteChunksByKnowledgeID(granted, id), "Git")
+					require.NoError(t, db.Exec("UPDATE chunks SET content_revision=1").Error)
 					return
 				}
 				if strings.HasPrefix(scenario, "delete_") {
-					require.NoError(t, chunks.DeleteChunk(granted, "a"))
+					require.ErrorContains(t, chunks.DeleteChunk(granted, "a"), "Git")
+					content := "edit"
+					_, err = chunks.UpdateDocumentChunk(granted, "a", &content, nil, nil)
+					require.ErrorContains(t, err, "Git")
+					require.NoError(t, db.Exec("UPDATE chunks SET content_revision=1").Error)
 					return
 				}
 				_, err = chunks.UpsertGeneratedQuestion(granted, "a", "", "manual?")
@@ -1508,6 +1513,7 @@ func TestGitPublishQueue(t *testing.T) {
 					change.Branch = "release"
 					_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
 					require.NoError(t, err)
+					require.Len(t, q, 1)
 					release, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
 					require.NoError(t, err)
 					require.Equal(t, 1, release.Counts[types.GitAdded])

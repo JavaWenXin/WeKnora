@@ -444,3 +444,11 @@ func TestUpdateKnowledgeUnlessSourceReplacedSkipsStaleSave(t *testing.T) {
 	assert.Equal(t, "new/file.md", h.repo.row.FilePath)
 	assert.NotEqual(t, types.ParseStatusFailed, h.repo.row.ParseStatus)
 }
+
+func TestGitBodyRejectsFileReplacement(t *testing.T) {
+	h := newReplaceFileHarness(t)
+	h.repo.row.Channel = types.ConnectorTypeGitRepo
+	_, err := h.replace(t, "# edited", "notes/a.md", nil)
+	require.ErrorContains(t, err, "Git")
+	assert.Zero(t, h.store.saved)
+}

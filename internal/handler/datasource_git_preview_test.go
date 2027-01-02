@@ -96,6 +96,7 @@ func TestGitPreviewHTTP(t *testing.T) {
 	r := newDataSourceTestRouter(h)
 	base := "/datasource/:id/git/previews"
 	r.POST(base, h.PreviewGit)
+	r.POST("/datasource/:id/git/reconcile", h.ReconcileGit)
 	r.POST("/datasource/:id/git/sync", h.SyncGitNow)
 	r.PUT("/datasource/:id/git/sync-settings", h.ConfigureGitSync)
 	r.POST("/datasource/:id/git/sync-settings/preview", h.PreviewGitSettings)
@@ -121,10 +122,12 @@ func TestGitPreviewHTTP(t *testing.T) {
 	call("POST", "/sync", "{}", 400)
 	call("POST", "/git/sync", `{"confirm_removal":true}`, 400)
 	call("POST", "/git/sync", `{}`, 400)
+	require.Contains(t, call("POST", "/git/reconcile", `{}`, 200), `"confirmable":true`)
 	policy := `{"branch":"main","snapshot_authorized":true,"policy":{"mode":"automatic","include":["**"],"sync_deletions":false}}`
 	caller.Role = types.TenantRoleViewer
 	call("PUT", "/git/sync-settings", policy, 404)
 	call("POST", "/git/sync", `{}`, 404)
+	call("POST", "/git/reconcile", `{}`, 404)
 	caller.Role = types.TenantRoleAdmin
 	call("PUT", "/git/sync-settings", `{"branch":"main","policy":{"mode":"automatic","include":["**"]}}`, 400)
 	call("PUT", "/git/sync-settings", `{"branch":"main","snapshot_authorized":true,"policy":{"mode":"automatic","include":["**"],"schedule":"* * * * * *"}}`, 400)
@@ -171,6 +174,7 @@ func TestGitPreviewHTTP(t *testing.T) {
 	call("POST", "/git/previews", `{"include":["**"],"create_separate":["b.md"]}`, 400)
 	require.Contains(t, call("GET", path+"/task", "", 200), `"status":"pending"`)
 	call("GET", "/git/tasks/latest", "", 404)
+	require.Contains(t, call("POST", "/git/reconcile", `{}`, 202), `"status":"queued"`)
 	var automatic types.GitPreviewTask
 	require.NoError(t, json.Unmarshal([]byte(call("POST", "/git/sync", `{}`, 202)), &automatic))
 	require.Equal(t, "queued", automatic.Status)

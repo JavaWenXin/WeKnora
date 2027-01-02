@@ -58,7 +58,7 @@ func restoreGitBatch(tx *gorm.DB, p *types.GitPreview, batch []gitDisableItem, u
 	for _, item := range stored {
 		byID[item.KnowledgeID] = item
 	}
-	docs, err := gitDocuments(tx.Where("id IN ?", ids), p.TenantID, p.KnowledgeBaseID)
+	docs, err := gitDocuments(tx.Where("id IN ?", ids), p.TenantID, p.KnowledgeBaseID, false)
 	if err != nil {
 		return err
 	}

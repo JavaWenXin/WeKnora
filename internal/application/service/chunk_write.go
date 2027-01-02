@@ -141,3 +141,7 @@ func (s *chunkService) validateDocumentChunkRelations(ctx context.Context, chunk
 	}
 	return nil
 }
+
+func gitReadOnlyError() error {
+	return apperrors.NewForbiddenError("Git 文档正文只读，请在源仓库修改")
+}
