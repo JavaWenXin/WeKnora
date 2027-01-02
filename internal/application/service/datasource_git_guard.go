@@ -42,7 +42,7 @@ func planGitVisibility(ds *types.DataSource, p *types.GitPreview, bindings map[s
 	held := false
 	for _, c := range p.Changes {
 		if c.Kind == types.GitPendingDisable && rules.Match(c.Path) {
-			held = held || docs.PendingApproval[bindings[c.Path].KnowledgeID]
+			held = held || bindings[c.Path].DisableApprovalPending
 			missing++
 		}
 	}

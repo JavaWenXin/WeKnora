@@ -104,7 +104,11 @@ func switchGitVisibility(tx *gorm.DB, p *types.GitPreview, items []gitDisableIte
 	if result.RowsAffected != int64(len(items)) {
 		return types.ErrGitPreviewInvalid
 	}
-	result = tx.Table("git_publications").Where("tenant_id=? AND knowledge_base_id=? AND data_source_id=? AND knowledge_id IN ? AND intent_id=''", p.TenantID, p.KnowledgeBaseID, p.DataSourceID, ids).Updates(map[string]any{"disabled_task_id": marker, "target_version": now.Format(time.RFC3339Nano)})
+	visibility := map[string]any{"disabled_task_id": marker, "target_version": now.Format(time.RFC3339Nano)}
+	if p.Guarded || len(p.ScopeRemoved) > 0 {
+		visibility["disable_approval_pending"] = false
+	}
+	result = tx.Table("git_publications").Where("tenant_id=? AND knowledge_base_id=? AND data_source_id=? AND knowledge_id IN ? AND intent_id=''", p.TenantID, p.KnowledgeBaseID, p.DataSourceID, ids).Updates(visibility)
 	if result.Error != nil {
 		return result.Error
 	}

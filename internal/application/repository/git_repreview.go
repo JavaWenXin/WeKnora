@@ -34,15 +34,6 @@ func gitPreviewDocuments(ctx context.Context, tx *gorm.DB, ds *types.DataSource,
 		}); err != nil {
 			return docs, err
 		}
-		latest := tx.Table("git_preview_tasks t").Select("t.id").Joins("JOIN git_previews p ON p.id=t.preview_id").Where("p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND t.publication_version=1", ds.TenantID, ds.KnowledgeBaseID, ds.ID).Order("t.created_at DESC,t.id DESC").Limit(1)
-		var ids []string
-		if err := tx.Table("git_publish_results").Where("task_id IN (?) AND reason='approval_required' AND knowledge_id<>''", latest).Pluck("knowledge_id", &ids).Error; err != nil {
-			return docs, err
-		}
-		docs.PendingApproval = make(map[string]bool, len(ids))
-		for _, id := range ids {
-			docs.PendingApproval[id] = true
-		}
 	}
 	user := types.CallerFromContext(ctx).UserID
 	var candidates []struct{ TaskID, KnowledgeID, ExternalID string }

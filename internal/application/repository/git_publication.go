@@ -18,6 +18,7 @@ import (
 )
 
 type gitPublication struct {
+	DisableApprovalPending                                           bool   `gorm:"<-:update"`
 	DisabledTaskID                                                   string `gorm:"<-:update"`
 	SourceURL                                                        string
 	TargetVersion                                                    string
@@ -349,6 +350,9 @@ func (r *DataSourceRepository) finishGitPath(ctx context.Context, c types.GitCla
 			}
 			if err := saveGitBinding(tx, ds, pub, knowledgeID, values); err != nil {
 				return err
+			}
+			if pub.DisableApprovalPending {
+				values["disable_approval_pending"] = false
 			}
 			values["knowledge_id"], values["file_hash"], values["published_sha"] = knowledgeID, pub.IntentHash, pub.IntentSHA
 		}

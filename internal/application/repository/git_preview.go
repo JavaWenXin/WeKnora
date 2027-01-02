@@ -294,6 +294,7 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 		if b.DataSourceID != pub.DataSourceID || b.KnowledgeID != pub.KnowledgeID || b.Path != pub.Path {
 			return nil, types.ErrGitPreviewInvalid
 		}
+		b.DisableApprovalPending = pub.DisableApprovalPending
 		b.DisabledTaskID = pub.DisabledTaskID
 		b.AutoDisabled = autoDisabled[b.KnowledgeID]
 		b.SourceURL = pub.SourceURL
@@ -406,6 +407,9 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 			if err := authorizeGitVisibility(ctx, tx, &ds, p); err != nil {
 				return err
 			}
+		}
+		if err := trackGitDisableApproval(tx, p, previous); err != nil {
+			return err
 		}
 		if err := restoreGitSelection(ctx, tx, &ds, p, task, previous); err != nil {
 			return err

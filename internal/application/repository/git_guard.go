@@ -108,7 +108,7 @@ func disableGitBatch(tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, tas
 	for i := range items {
 		item := &items[i]
 		b := byPath[item.Path]
-		if gitrepo.Conflict(docs, ds.ID, b.ExternalID, b, selected[i]) != "" {
+		if reason == "source_deleted" && b.DisableApprovalPending || gitrepo.Conflict(docs, ds.ID, b.ExternalID, b, selected[i]) != "" {
 			return types.ErrGitPreviewInvalid
 		}
 		item.TaskID = taskID
@@ -193,4 +193,37 @@ func (r *DataSourceRepository) ApplyGitScope(ctx context.Context, original, upda
 		}
 		return (&DataSourceRepository{db: tx}).PatchSyncSettings(ctx, updated, ds.Config, fields)
 	})
+}
+
+// 发布历史可以清理，停用审批随当前来源关联持久化。来源锁和预览摘要已在消费事务中核对。
+func trackGitDisableApproval(tx *gorm.DB, p *types.GitPreview, previous map[string]types.GitBinding) error {
+	if !p.Automatic {
+		return nil
+	}
+	var hold, release []string
+	for _, c := range p.Changes {
+		b := previous[c.Path]
+		switch {
+		case c.Kind == types.GitPendingDisable && c.Reason == "approval_required" && !b.DisableApprovalPending:
+			hold = append(hold, b.ExternalID)
+		case c.Kind == types.GitUnchanged && b.DisableApprovalPending:
+			release = append(release, b.ExternalID)
+		}
+	}
+	update := func(ids []string, pending bool) error {
+		for batch := range slices.Chunk(ids, 400) {
+			res := tx.Table("git_publications").Where("tenant_id=? AND knowledge_base_id=? AND data_source_id=? AND external_id IN ? AND intent_id='' AND disable_approval_pending=?", p.TenantID, p.KnowledgeBaseID, p.DataSourceID, batch, !pending).Update("disable_approval_pending", pending)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != int64(len(batch)) {
+				return types.ErrGitPreviewInvalid
+			}
+		}
+		return nil
+	}
+	if err := update(hold, true); err != nil {
+		return err
+	}
+	return update(release, false)
 }

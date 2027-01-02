@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -588,7 +589,11 @@ func gitTestMigrations(t *testing.T) ([]byte, error) {
 	b, e := os.ReadFile("../../../migrations/sqlite/000063_git_publications.up.sql")
 	require.NoError(t, e)
 	c, e := os.ReadFile("../../../migrations/sqlite/000064_git_recovery.up.sql")
-	return append(append(a, b...), c...), e
+	require.NoError(t, e)
+	d, e := os.ReadFile("../../../migrations/sqlite/000065_git_disable.up.sql")
+	require.NoError(t, e)
+	guard, e := os.ReadFile("../../../migrations/sqlite/000066_git_disable_approval.up.sql")
+	return bytes.Join([][]byte{a, b, c, d, guard}, []byte("\n")), e
 }
 
 func TestGitPreviewPublicationIntent(t *testing.T) {

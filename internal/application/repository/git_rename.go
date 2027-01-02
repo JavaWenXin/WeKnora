@@ -53,7 +53,7 @@ func renameGitDocument(tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, c
 	if err := gitCAS(scope("git_bindings").Where("version=? AND manually_modified=false", b.Version).Updates(map[string]any{"path": c.Path, "version": b.Version + 1})); err != nil {
 		return err
 	}
-	if err := gitCAS(scope("git_publications").Where("external_id=? AND intent_id='' AND target_version=?", b.ExternalID, b.TargetVersion).Updates(map[string]any{"path": c.Path, "external_id": id.ExternalID, "source_url": id.SourceURL, "published_sha": p.SHA, "task_id": result.TaskID, "binding_version": b.Version, "target_version": now.Format(time.RFC3339Nano)})); err != nil {
+	if err := gitCAS(scope("git_publications").Where("external_id=? AND intent_id='' AND target_version=?", b.ExternalID, b.TargetVersion).Updates(map[string]any{"disable_approval_pending": false, "path": c.Path, "external_id": id.ExternalID, "source_url": id.SourceURL, "published_sha": p.SHA, "task_id": result.TaskID, "binding_version": b.Version, "target_version": now.Format(time.RFC3339Nano)})); err != nil {
 		return err
 	}
 	result.Status, result.Reason, result.KnowledgeID, result.PublishedSHA, result.ExternalID, result.SourceURL = "completed", "renamed", b.KnowledgeID, p.SHA, id.ExternalID, id.SourceURL

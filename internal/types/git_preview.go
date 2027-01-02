@@ -130,11 +130,10 @@ type GitClaim struct {
 }
 
 type GitDocuments struct {
-	PendingApproval map[string]bool
-	Recoveries      map[string]GitPublishResult
-	Names, Hashes   map[string]bool
-	External        map[string][]string
-	ByID            map[string]GitDocument
+	Recoveries    map[string]GitPublishResult
+	Names, Hashes map[string]bool
+	External      map[string][]string
+	ByID          map[string]GitDocument
 }
 type GitDocument struct {
 	Enabled, Disabled, IndexReady, Rebuildable                      bool
@@ -145,6 +144,7 @@ type GitDocument struct {
 }
 
 type GitBinding struct {
+	DisableApprovalPending                       bool   `json:"disable_approval_pending,omitempty" gorm:"-"`
 	AutoDisabled                                 bool   `json:"auto_disabled,omitempty" gorm:"-"`
 	DisabledTaskID                               string `json:"disabled_task_id,omitempty" gorm:"-"`
 	FingerprintVerified                          bool   `json:"-" gorm:"-"`

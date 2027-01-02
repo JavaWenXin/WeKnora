@@ -1,10 +1,10 @@
 package service
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 
@@ -14,7 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGitReconcileRetrieval(t *testing.T) {
+func gitRetrievalFixture(t *testing.T) (*reparseE2EHarness, context.Context, *types.DataSource, *confirmedCache, *DataSourceService) {
+	t.Helper()
 	h := newReparseE2EHarness(t)
 	db := h.db
 	require.NoError(t, db.AutoMigrate(&types.DataSource{}, &types.TenantMember{}, &types.KnowledgeTag{}, &types.KnowledgeTagRelation{}))
@@ -22,9 +23,6 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	sql, err := gitTestMigrations(t)
 	require.NoError(t, err)
 	require.NoError(t, db.Exec(string(sql)).Error)
-	migration, err := os.ReadFile("../../../migrations/sqlite/000065_git_disable.up.sql")
-	require.NoError(t, err)
-	require.NoError(t, db.Exec(string(migration)).Error)
 	ctx := types.WithCaller(h.writeCtx(), types.Caller{TenantID: h.tenant.ID, UserID: "u", Role: types.TenantRoleAdmin})
 	require.NoError(t, repository.NewTenantMemberRepository(db).Create(ctx, &types.TenantMember{TenantID: h.tenant.ID, UserID: "u", Role: types.TenantRoleAdmin}))
 	ds := &types.DataSource{ID: "source", Name: "docs", Type: types.ConnectorTypeGitRepo, Status: types.DataSourceStatusActive, TenantID: h.tenant.ID, KnowledgeBaseID: h.kb.ID, Config: types.JSON(`{"type":"git_repo","settings":{"provider":"gitea","repo_url":"https://git.example.org/team/demo.git","branch":"main","snapshot_authorized":true}}`)}
@@ -34,6 +32,12 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	require.NoError(t, s.dsRepo.Create(ctx, ds))
 	_, err = s.ConfigureGitSync(ctx, ds.ID, types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"**"}}})
 	require.NoError(t, err)
+	return h, ctx, ds, cache, &s
+}
+
+func TestGitReconcileRetrieval(t *testing.T) {
+	h, ctx, ds, cache, s := gitRetrievalFixture(t)
+	db := h.db
 	process := func() {
 		t.Helper()
 		jobs := h.queue.takeTasks(types.TypeGitPublication)
@@ -309,4 +313,181 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	require.Equal(t, "skipped", view.Results[0].Status)
 	require.Equal(t, "index_unverified", view.Results[0].Reason)
 	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, "Indexed while the deletion batch is pending"), 2)
+}
+
+type guardSnapshot struct {
+	*previewCache
+	content map[string][]byte
+}
+
+func (c *guardSnapshot) ReadConfirmed(ctx context.Context, _ uint64, _ string, load func(context.Context) (*types.DataSourceConfig, error), sha string, selected map[string]string, _ int64) (map[string][]byte, error) {
+	if _, err := load(ctx); err != nil {
+		return nil, err
+	}
+	if sha != c.head {
+		return nil, types.ErrGitPreviewInvalid
+	}
+	files := map[string][]byte{}
+	for name, blob := range selected {
+		files[name] = c.content[blob]
+	}
+	return files, nil
+}
+
+func TestGitGuardSurvivesOrdinaryPublication(t *testing.T) {
+	h, ctx, ds, _, s := gitRetrievalFixture(t)
+	cache := &guardSnapshot{previewCache: &previewCache{}, content: map[string][]byte{}}
+	s.gitCache = cache
+	cache.scan = func(*gitrepo.Rules) gitrepo.ManifestResult {
+		return gitrepo.ManifestResult{SHA: cache.head, Entries: cache.entries}
+	}
+	entries := make([]gitrepo.Entry, 50)
+	for i := range entries {
+		body := []byte(fmt.Sprintf("Document number %02d for approval test", i))
+		blob := fmt.Sprintf("%040x", i+1)
+		cache.content[blob] = body
+		entries[i] = gitrepo.Entry{Path: fmt.Sprintf("%02d.md", i), BlobID: blob, FileHash: fmt.Sprintf("%x", md5.Sum(body)), Size: int64(len(body))}
+	}
+	h.searchSvc.repo = repository.NewKnowledgeBaseRepository(h.db)
+	handler := NewKnowledgePostProcessService(h.svc.repo, h.searchSvc, h.svc.chunkService, h.svc.chunkRepo, h.queue, repository.NewTaskPendingOpsRepository(h.db), nil, h.svc.spanTracker)
+	run := func() {
+		t.Helper()
+		jobs := h.queue.takeTasks(types.TypeGitPublication)
+		require.Len(t, jobs, 1)
+		require.NoError(t, s.ProcessGitPublication(t.Context(), jobs[0]))
+	}
+	finish := func(task *types.GitPreviewTask, n int) *types.GitTaskView {
+		t.Helper()
+		run()
+		docs := h.queue.takeTasks(types.TypeDocumentProcess)
+		require.Len(t, docs, n)
+		for _, doc := range docs {
+			require.NoError(t, h.svc.ProcessDocument(t.Context(), doc))
+		}
+		posts := h.queue.takeTasks(types.TypeKnowledgePostProcess)
+		require.Len(t, posts, n)
+		for _, job := range posts {
+			var post types.KnowledgePostProcessPayload
+			require.NoError(t, json.Unmarshal(job.Payload(), &post))
+			require.NoError(t, handler.Handle(ctx, job))
+			_, ok, err := h.svc.repo.FinalizeSubtask(ctx, post.KnowledgeID, post.Attempt)
+			require.NoError(t, err)
+			require.True(t, ok)
+		}
+		if n > 0 {
+			run()
+		}
+		v, err := s.GetGitTask(ctx, ds.ID, task.PreviewID, 1, 100)
+		require.NoError(t, err)
+		require.Equal(t, "completed", v.Status)
+		return v
+	}
+	reconcile := func(n int) *types.GitTaskView {
+		t.Helper()
+		_, task, err := s.ReconcileGit(ctx, ds.ID)
+		require.NoError(t, err)
+		return finish(task, n)
+	}
+	cache.head = strings.Repeat("1", 40)
+	cache.entries = entries[:40]
+	initial := reconcile(40)
+	require.Len(t, initial.Results, 40)
+	cache.head = strings.Repeat("2", 40)
+	cache.entries = entries[12:]
+	guarded := reconcile(10)
+	require.Len(t, guarded.Results, 50)
+	for _, r := range guarded.Results[:12] {
+		require.Equal(t, "approval_required", r.Reason)
+	}
+	for _, r := range guarded.Results[40:] {
+		require.Equal(t, "completed", r.Status)
+	}
+	p, err := s.PreviewGit(ctx, ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.True(t, p.Guarded)
+	require.True(t, p.Confirmable)
+	ordinary, err := s.PublishGit(ctx, ds.ID, p.ID, true)
+	require.NoError(t, err)
+	middle := finish(ordinary, 0)
+	for _, r := range middle.Results[:12] {
+		require.Equal(t, "skipped", r.Status)
+	}
+	require.NoError(t, h.db.Exec("DELETE FROM git_publish_results WHERE reason='approval_required'").Error)
+	s.dsRepo = repository.NewDataSourceRepository(h.db)
+	after := reconcile(0)
+	disabled := 0
+	for _, r := range after.Results {
+		if r.Status == "disabled" {
+			disabled++
+		}
+	}
+	require.Zero(t, disabled, "automatic reconciliation after ordinary publication")
+	for _, r := range after.Results[:12] {
+		require.Equal(t, "approval_required", r.Reason)
+	}
+
+	cache.head = strings.Repeat("5", 40)
+	replacement := []byte("Changed while removal is pending")
+	updated := entries[12]
+	updated.BlobID = strings.Repeat("e", 40)
+	updated.FileHash = fmt.Sprintf("%x", md5.Sum(replacement))
+	updated.Size = int64(len(replacement))
+	cache.entries = append([]gitrepo.Entry{updated}, entries[13:]...)
+	mixed, err := s.PreviewGit(ctx, ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.True(t, mixed.Guarded)
+	require.False(t, mixed.CanDisable())
+	require.True(t, mixed.Confirmable)
+	mixedTask, err := s.PublishGit(ctx, ds.ID, mixed.ID, true)
+	require.NoError(t, err)
+	run()
+	failed, err := s.GetGitTask(ctx, ds.ID, mixedTask.PreviewID, 1, 100)
+	require.NoError(t, err)
+	require.True(t, failed.Results[12].Retryable, "%+v", failed.Results[12])
+	cache.content[updated.BlobID] = replacement
+	retry, err := s.RetryGit(ctx, ds.ID, mixedTask.PreviewID, 12, failed.Generation)
+	require.NoError(t, err)
+	finish(retry, 1)
+	entries[12] = updated
+	for _, row := range reconcile(0).Results[:12] {
+		require.Equal(t, "approval_required", row.Reason)
+	}
+	stale, err := s.PreviewGit(ctx, ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.True(t, stale.Guarded)
+	cache.head = strings.Repeat("3", 40)
+	moved := entries[1]
+	moved.Path = "moved.md"
+	cache.entries = append([]gitrepo.Entry{entries[0]}, entries[12:]...)
+	cache.entries = append(cache.entries, moved)
+	revised := reconcile(0)
+	require.Equal(t, types.GitUnchanged, revised.Results[0].Kind)
+	require.Equal(t, types.GitRenamed, revised.Results[49].Kind)
+	require.Equal(t, initial.Results[1].KnowledgeID, revised.Results[49].KnowledgeID)
+	paths := make([]string, 12)
+	for i := range paths {
+		paths[i] = entries[i].Path
+	}
+	_, err = s.DisableGit(ctx, ds.ID, stale.ID, paths)
+	require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
+	review, err := s.PreviewGit(ctx, ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.True(t, review.Guarded)
+	require.Equal(t, 10, review.Counts[types.GitPendingDisable])
+	_, err = s.DisableGit(ctx, ds.ID, review.ID, paths[2:])
+	require.NoError(t, err)
+	run()
+	approved, err := s.GetGitTask(ctx, ds.ID, review.ID, 1, 100)
+	require.NoError(t, err)
+	require.Equal(t, "completed", approved.Status)
+	bindings, err := s.dsRepo.(GitBindingReader).ReadGitBindings(ctx, ds.TenantID, ds.KnowledgeBaseID, ds.ID)
+	require.NoError(t, err)
+	for _, b := range bindings {
+		require.False(t, b.DisableApprovalPending, b.Path)
+	}
+	cache.head = strings.Repeat("4", 40)
+	cache.entries = entries[12:]
+	next := reconcile(0)
+	require.Equal(t, "disabled", next.Results[0].Status, "returned document retained stale approval")
+	require.Equal(t, "disabled", next.Results[len(next.Results)-1].Status, "renamed document retained stale approval")
 }
