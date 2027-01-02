@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/application/repository"
@@ -237,26 +238,42 @@ func TestGitQueuedReconciliationSurvivesOrdinaryTriggers(t *testing.T) {
 }
 
 func TestGitTransientCheckBackoff(t *testing.T) {
-	s, f, ctx, c, q := scheduleFixture(t)
-	c.resolve = func() (string, error) { return "", gitrepo.ErrTransport }
-	now := time.Now().Add(2 * time.Hour).Truncate(time.Hour)
-	require.Error(t, s.CheckGitSchedules(t.Context(), now))
-	for i, delay := range []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute} {
-		now = now.Add(delay)
-		require.NoError(t, s.CheckGitSchedules(t.Context(), now.Add(-time.Second)))
-		require.EqualValues(t, i+1, c.heads.Load())
-		restarted := *s
-		require.ErrorIs(t, restarted.CheckGitSchedules(t.Context(), now), gitrepo.ErrTransport)
-	}
-	require.NoError(t, s.CheckGitSchedules(t.Context(), now.Add(time.Minute)))
-	require.EqualValues(t, 4, c.heads.Load())
-	ds, err := s.GetDataSource(ctx, f.ds.ID)
-	require.NoError(t, err)
-	require.Equal(t, "git_retry_exhausted", ds.ErrorMessage)
-	c.resolve = nil
-	_, err = s.SyncGitNow(ctx, f.ds.ID)
-	require.NoError(t, err)
-	require.Len(t, q, 1)
+	synctest.Test(t, func(t *testing.T) {
+		s, f, ctx, c, q := scheduleFixture(t)
+		db, err := f.db.DB()
+		require.NoError(t, err)
+		defer db.Close()
+		c.resolve = func() (string, error) { time.Sleep(90 * time.Second); return "", gitrepo.ErrTransport }
+		time.Sleep(time.Hour)
+		started := time.Now()
+		require.ErrorIs(t, s.CheckGitSchedules(t.Context(), started), gitrepo.ErrTransport)
+		for i, delay := range []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute} {
+			ds, err := s.GetDataSource(ctx, f.ds.ID)
+			require.NoError(t, err)
+			var state types.GitCheckState
+			require.NoError(t, json.Unmarshal(ds.LastSyncResult, &state))
+			require.NotNil(t, state.Retry)
+			require.Equal(t, started.UTC(), state.CheckedAt)
+			require.Equal(t, time.Now().UTC().Add(delay), state.Retry.At)
+			time.Sleep(delay - time.Nanosecond)
+			require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now()))
+			require.EqualValues(t, i+1, c.heads.Load())
+			time.Sleep(time.Nanosecond)
+			started = time.Now()
+			restarted := *s
+			require.ErrorIs(t, restarted.CheckGitSchedules(t.Context(), started), gitrepo.ErrTransport)
+		}
+		time.Sleep(time.Minute)
+		require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now()))
+		require.EqualValues(t, 4, c.heads.Load())
+		ds, err := s.GetDataSource(ctx, f.ds.ID)
+		require.NoError(t, err)
+		require.Equal(t, "git_retry_exhausted", ds.ErrorMessage)
+		c.resolve = nil
+		_, err = s.SyncGitNow(ctx, f.ds.ID)
+		require.NoError(t, err)
+		require.Len(t, q, 1)
+	})
 }
 
 func TestGitReauthorization(t *testing.T) {

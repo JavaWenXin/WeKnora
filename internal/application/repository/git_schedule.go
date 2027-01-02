@@ -252,7 +252,7 @@ func (r *DataSourceRepository) FinishGitCheck(ctx context.Context, check types.G
 			st.Status = "failed"
 		}
 		if reason == "git_retry_pending" && ds.UpdatedAt.Equal(check.Source.UpdatedAt) {
-			reason = scheduleGitRetry(&st, st.CheckedAt, types.GitRetry{User: check.User, Key: check.Key, Target: check.Target, Version: gitrepo.ConfigVersion(&ds, utils.GetMaxFileSize())})
+			reason = scheduleGitRetry(&st, time.Now(), types.GitRetry{User: check.User, Key: check.Key, Target: check.Target, Version: gitrepo.ConfigVersion(&ds, utils.GetMaxFileSize())})
 		} else {
 			st.Retry = nil
 		}
