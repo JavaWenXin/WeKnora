@@ -116,7 +116,7 @@ func (r *DataSourceRepository) UpdateStatus(ctx context.Context, id, status stri
 		Where("id = ?", id).
 		UpdateColumns(map[string]interface{}{
 			"status":     status,
-			"updated_at": time.Now().UTC(),
+			"updated_at": gorm.Expr("CASE WHEN type = ? THEN updated_at ELSE ? END", types.ConnectorTypeGitRepo, time.Now().UTC()),
 		}).Error
 }
 

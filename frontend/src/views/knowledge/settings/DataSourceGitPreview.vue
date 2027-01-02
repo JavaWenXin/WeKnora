@@ -7,7 +7,7 @@ import {
   type GitSyncPolicy, type GitChange, type GitPreview, type GitPreviewTask, type GitTaskResult, type GitTaskView,
 } from '@/api/datasource'
 
-const props = defineProps<{ sourceId: string; policy?: GitSyncPolicy }>()
+const props = defineProps<{ sourceId: string; policy?: GitSyncPolicy; generatedPreview?: string }>()
 const { t } = useI18n()
 const { available, identity, checkSession, sessionGuard } = useGitSession()
 const include = ref('')
@@ -114,7 +114,10 @@ watch([() => props.sourceId, identity, available], ([id, , allowed]) => {
   if (id && allowed) {
     include.value = props.policy?.include?.join('\n') || ''
     exclude.value = props.policy?.exclude?.join('\n') || ''
-    loadTask(1)
+    if (props.generatedPreview) {
+      include.value = '**'
+      void run('preview', () => getGitPreview(id, props.generatedPreview!, 1), showPreview)
+    } else loadTask(1)
   }
 }, { flush: 'sync', immediate: true })
 onBeforeUnmount(clearSource)

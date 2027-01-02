@@ -209,6 +209,7 @@ func (s *DataSourceService) ValidateGitCredentials(ctx context.Context, kbID str
 }
 
 type GitSnapshotCache interface {
+	ResolveHead(context.Context, *types.DataSourceConfig) (string, error)
 	ReadConfirmed(context.Context, uint64, string, func(context.Context) (*types.DataSourceConfig, error), string, map[string]string, int64) (map[string][]byte, error)
 	ReadManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64) (gitrepo.ManifestResult, error)
 	WithManifest(ctx context.Context, tenant uint64, source string, load func(context.Context) (*types.DataSourceConfig, error), rules *gitrepo.Rules, limit int64, use func(context.Context, gitrepo.ManifestResult) error) error

@@ -466,7 +466,7 @@ func (s *DataSourceService) verifyGitSnapshot(ctx context.Context, id string, p 
 			return err
 		}
 		validate := func(ds *types.DataSource, rows []types.GitBinding, docs types.GitDocuments) error {
-			if checkGitManual(ds) != nil || !ds.UpdatedAt.Equal(source.current.UpdatedAt) || !slices.Equal(ds.Config, source.current.Config) || limit != utils.GetMaxFileSize() {
+			if validateGitCheck(ctx, ds) != nil || checkGitManual(ds) != nil || !ds.UpdatedAt.Equal(source.current.UpdatedAt) || !slices.Equal(ds.Config, source.current.Config) || limit != utils.GetMaxFileSize() {
 				return types.ErrGitPreviewInvalid
 			}
 			previous, err := validateGitBindings(rows)

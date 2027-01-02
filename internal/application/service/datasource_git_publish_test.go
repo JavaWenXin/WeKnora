@@ -31,6 +31,10 @@ type confirmedCache struct {
 	readErr    error
 }
 
+func (c *confirmedCache) ResolveHead(context.Context, *types.DataSourceConfig) (string, error) {
+	return previewBlob, nil
+}
+
 func (c *confirmedCache) ReadConfirmed(ctx context.Context, tenant uint64, id string, load func(context.Context) (*types.DataSourceConfig, error), sha string, selected map[string]string, limit int64) (map[string][]byte, error) {
 	if c.beforeLoad != nil {
 		c.beforeLoad()
@@ -1477,52 +1481,55 @@ func TestGitPublishQueue(t *testing.T) {
 				retry(v, true)
 				return
 			}
-			if scenario == "unchanged" || scenario == "automatic" {
+			if scenario == "automatic" {
+				task, err := s.SyncGitNow(ctx, f.ds.ID)
+				require.NoError(t, err)
+				require.Equal(t, "unchanged", task.Status)
+				require.Empty(t, q)
+				require.Equal(t, 1, cache.reads)
+			}
+			if scenario == "unchanged" {
 				old := v.Results[0]
 				v = run(body, previewBlob)
 				require.Equal(t, "unchanged", v.Results[0].Kind)
 				require.Equal(t, old.SourceURL, v.Results[0].SourceURL)
 				require.Equal(t, id, v.Results[0].KnowledgeID)
 				require.Equal(t, 1, cache.reads)
-				if scenario == "automatic" {
-					cache.entries = []gitrepo.Entry{}
-					_, err = s.SyncGitNow(ctx, f.ds.ID)
-					require.Error(t, err)
-					require.Empty(t, q)
-					cache.entries = []gitrepo.Entry{{Path: "a.md", BlobID: previewBlob, Size: int64(len(body)), FileHash: fmt.Sprintf("%x", md5.Sum([]byte(body)))}}
-					change := types.GitSyncSettings{Branch: "release", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"**"}}}
-					_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
-					require.Error(t, err)
-					preview, err := s.PreviewGitSettings(ctx, f.ds.ID, change)
-					require.NoError(t, err)
-					require.Equal(t, 1, preview.Counts[types.GitAdded])
-					require.False(t, preview.Confirmable)
-					change.PreviewID = preview.ID
-					cache.entries[0].BlobID = strings.Repeat("b", 40)
-					_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
-					require.Error(t, err)
-					cache.entries[0].BlobID = previewBlob
-					change.Branch = "other"
-					_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
-					require.Error(t, err)
-					change.Branch = "release"
-					_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
-					require.NoError(t, err)
-					release, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
-					require.NoError(t, err)
-					require.Equal(t, 1, release.Counts[types.GitAdded])
-					change.Branch = "main"
-					preview, err = s.PreviewGitSettings(ctx, f.ds.ID, change)
-					require.NoError(t, err)
-					require.Equal(t, 1, preview.Counts[types.GitUnchanged])
-					change.PreviewID = preview.ID
-					_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
-					require.NoError(t, err)
-					rows, err := s.dsRepo.(GitBindingReader).ReadGitBindings(ctx, 1, f.ds.KnowledgeBaseID, f.ds.ID)
-					require.NoError(t, err)
-					require.Len(t, rows, 1)
-					require.Equal(t, id, rows[0].KnowledgeID)
-				}
+				return
+			}
+			if scenario == "automatic" {
+				change := types.GitSyncSettings{Branch: "release", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"**"}}}
+				_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
+				require.Error(t, err)
+				preview, err := s.PreviewGitSettings(ctx, f.ds.ID, change)
+				require.NoError(t, err)
+				require.Equal(t, 1, preview.Counts[types.GitAdded])
+				require.False(t, preview.Confirmable)
+				change.PreviewID = preview.ID
+				cache.entries[0].BlobID = strings.Repeat("b", 40)
+				_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
+				require.Error(t, err)
+				cache.entries[0].BlobID = previewBlob
+				change.Branch = "other"
+				_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
+				require.Error(t, err)
+				change.Branch = "release"
+				_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
+				require.NoError(t, err)
+				release, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
+				require.NoError(t, err)
+				require.Equal(t, 1, release.Counts[types.GitAdded])
+				change.Branch = "main"
+				preview, err = s.PreviewGitSettings(ctx, f.ds.ID, change)
+				require.NoError(t, err)
+				require.Equal(t, 1, preview.Counts[types.GitUnchanged])
+				change.PreviewID = preview.ID
+				_, err = s.ConfigureGitSync(ctx, f.ds.ID, change)
+				require.NoError(t, err)
+				rows, err := s.dsRepo.(GitBindingReader).ReadGitBindings(ctx, 1, f.ds.KnowledgeBaseID, f.ds.ID)
+				require.NoError(t, err)
+				require.Len(t, rows, 1)
+				require.Equal(t, id, rows[0].KnowledgeID)
 				return
 			}
 			if scenario == "cross_repo" {

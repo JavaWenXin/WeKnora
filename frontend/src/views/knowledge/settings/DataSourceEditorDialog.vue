@@ -1887,8 +1887,11 @@ async function handleSubmit() {
       form.value.config.credentials = {}
       if (run && id) {
         try {
-          await syncGitNow(id, current)
-          if (current()) MessagePlugin.success(t('datasource.gitRepo.started'))
+          const result = await syncGitNow(id, current)
+          if (!current()) return
+          if (result?.status === 'unchanged') MessagePlugin.info(t('datasource.gitRepo.noChanges'))
+          else if (result?.status === 'queued' && !result.id) MessagePlugin.info(t('datasource.gitRepo.queued'))
+          else MessagePlugin.success(t('datasource.gitRepo.started'))
         } catch {
           if (current()) MessagePlugin.warning(t('datasource.gitRepo.startFailed'))
         }

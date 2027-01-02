@@ -177,6 +177,9 @@ func (r *DataSourceRepository) FinishGitTask(ctx context.Context, id, from, stat
 		if err := gitCAS(tx.Model(&types.GitPreviewTask{}).Where("id=? AND status=? AND generation=?", id, from, generation).Update("status", status)); err != nil {
 			return err
 		}
+		if status == "completed" {
+			return recordGitSyncSuccess(tx, id)
+		}
 		if reason == "" {
 			return nil
 		}

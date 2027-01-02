@@ -162,7 +162,7 @@ func (s *DataSourceService) ConfigureGitSync(ctx context.Context, id string, req
 	return change.config.GitSync, nil
 }
 
-func (s *DataSourceService) SyncGitNow(ctx context.Context, id string) (*types.GitPreviewTask, error) {
+func (s *DataSourceService) publishGitNow(ctx context.Context, id, version, sha string) (*types.GitPreviewTask, error) {
 	ds, err := s.readGitSource(ctx, id)
 	if err != nil {
 		return nil, err
@@ -183,8 +183,15 @@ func (s *DataSourceService) SyncGitNow(ctx context.Context, id string) (*types.G
 	if err != nil {
 		return nil, err
 	}
-	if p.ConfigVersion != gitrepo.ConfigVersion(ds, utils.GetMaxFileSize()) || p.Counts[types.GitRestore] > 0 {
+	if p.SHA != sha || p.ConfigVersion != version || p.ConfigVersion != gitrepo.ConfigVersion(ds, utils.GetMaxFileSize()) || p.Counts[types.GitRestore] > 0 {
 		return nil, types.ErrGitPreviewInvalid
+	}
+	store, ok := s.dsRepo.(gitScheduleStore)
+	if !ok {
+		return nil, errGitBindings
+	}
+	if err := store.CheckGitActor(ctx, ds, cfg.GitSync.AuthorizedBy, 0); err != nil {
+		return nil, err
 	}
 	return s.PublishGit(ctx, id, p.ID, false)
 }
