@@ -2,6 +2,8 @@
 // Falls back to the raw cron expression for unknown patterns.
 
 const CRON_PRESET_MAP: Record<string, string> = {
+  '0 */5 * * * *': 'datasource.scheduleHuman.5min',
+  '0 */15 * * * *': 'datasource.scheduleHuman.15min',
   '0 */30 * * * *': 'datasource.scheduleHuman.30min',
   '0 0 * * * *': 'datasource.scheduleHuman.1h',
   '0 0 */6 * * *': 'datasource.scheduleHuman.6h',

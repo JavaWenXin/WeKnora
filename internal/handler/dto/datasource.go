@@ -73,6 +73,24 @@ func NewDataSourceResponse(ds *types.DataSource) *DataSourceResponse {
 		enrichRSSFeedURLsInSettings(ds.Type, parsed, cfgDTO)
 		configured = parsed.HasConfiguredCredentials(ds.Type)
 	}
+	result := json.RawMessage(ds.LastSyncResult)
+	if ds.Type == types.ConnectorTypeGitRepo && len(result) > 0 {
+		var state struct {
+			CheckedAt    *time.Time `json:"checked_at,omitempty"`
+			Trigger      string     `json:"trigger,omitempty"`
+			AuthorizedBy string     `json:"authorized_by,omitempty"`
+			Status       string     `json:"status,omitempty"`
+			Pending      bool       `json:"pending,omitempty"`
+		}
+		if json.Unmarshal(result, &state) == nil {
+			if state.CheckedAt != nil && state.CheckedAt.IsZero() {
+				state.CheckedAt = nil
+			}
+			result, _ = json.Marshal(state)
+		} else {
+			result = nil
+		}
+	}
 	return &DataSourceResponse{
 		ID:                   ds.ID,
 		TenantID:             ds.TenantID,
@@ -87,7 +105,7 @@ func NewDataSourceResponse(ds *types.DataSource) *DataSourceResponse {
 		SyncDeletions:        ds.SyncDeletions,
 		LastSyncAt:           ds.LastSyncAt,
 		LastSyncCursor:       json.RawMessage(ds.LastSyncCursor),
-		LastSyncResult:       json.RawMessage(ds.LastSyncResult),
+		LastSyncResult:       result,
 		ErrorMessage:         ds.ErrorMessage,
 		SyncLogRetentionDays: ds.SyncLogRetentionDays,
 		CreatedAt:            ds.CreatedAt,

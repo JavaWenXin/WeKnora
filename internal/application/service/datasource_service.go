@@ -721,6 +721,7 @@ func (s *DataSourceService) ResumeDataSource(ctx context.Context, id string) err
 	if err != nil {
 		return err
 	}
+	resumeGit := false
 	if ds.Type == types.ConnectorTypeGitRepo {
 		if err := checkGitManual(ds); err != nil {
 			return err
@@ -728,6 +729,16 @@ func (s *DataSourceService) ResumeDataSource(ctx context.Context, id string) err
 		cfg, err := ds.ParseConfig()
 		if err != nil || validateGitConfig(ds.Name, cfg) != nil {
 			return datasource.ErrInvalidConfig
+		}
+		if cfg.GitSync != nil {
+			store, ok := s.dsRepo.(gitScheduleStore)
+			if !ok {
+				return errGitBindings
+			}
+			if err := store.CheckGitActor(ctx, ds, cfg.GitSync.AuthorizedBy, 0); err != nil {
+				return err
+			}
+			resumeGit = true
 		}
 	}
 	if err := datasource.ValidateSyncSchedule(ds.SyncSchedule); err != nil {
@@ -753,6 +764,10 @@ func (s *DataSourceService) ResumeDataSource(ctx context.Context, id string) err
 	logger.Infof(ctx, "data source resumed: id=%s", id)
 	recordKBActivity(ctx, s.audit, ds.TenantID, ds.KnowledgeBaseID, types.AuditActionDataSourceResumed,
 		"data_source", ds.ID, types.AuditOutcomeSuccess, map[string]any{"name": ds.Name, "type": ds.Type})
+	if resumeGit {
+		_, err = s.SyncGitNow(ctx, id)
+		return err
+	}
 	return nil
 }
 
