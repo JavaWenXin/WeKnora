@@ -5,6 +5,22 @@ import (
 	"time"
 )
 
+type GitSyncSettings struct {
+	PreviewID          string        `json:"preview_id,omitempty"`
+	Branch             string        `json:"branch"`
+	SnapshotAuthorized bool          `json:"snapshot_authorized"`
+	Policy             GitSyncPolicy `json:"policy"`
+}
+
+type GitSyncPolicy struct {
+	Mode          string   `json:"mode"`
+	Schedule      string   `json:"schedule"`
+	SyncDeletions *bool    `json:"sync_deletions"`
+	Include       []string `json:"include"`
+	Exclude       []string `json:"exclude"`
+	AuthorizedBy  string   `json:"authorized_by"`
+}
+
 const GitPreviewEntryLimit = 20000
 
 var ErrGitPreviewInvalid = errors.New("git preview is stale or incomplete")

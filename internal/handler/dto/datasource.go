@@ -47,6 +47,7 @@ type DataSourceResponse struct {
 // DataSourceConfigDTO is types.DataSourceConfig with the Credentials map
 // removed by construction. Type, ResourceIDs and Settings remain visible.
 type DataSourceConfigDTO struct {
+	GitSync     *types.GitSyncPolicy   `json:"git_sync,omitempty"`
 	Type        string                 `json:"type"`
 	ResourceIDs []string               `json:"resource_ids,omitempty" extensions:"x-agent"`
 	Settings    map[string]interface{} `json:"settings,omitempty"`
@@ -65,6 +66,9 @@ func NewDataSourceResponse(ds *types.DataSource) *DataSourceResponse {
 			Type:        parsed.Type,
 			ResourceIDs: parsed.ResourceIDs,
 			Settings:    parsed.Settings,
+		}
+		if ds.Type == types.ConnectorTypeGitRepo {
+			cfgDTO.GitSync = parsed.GitSync
 		}
 		enrichRSSFeedURLsInSettings(ds.Type, parsed, cfgDTO)
 		configured = parsed.HasConfiguredCredentials(ds.Type)

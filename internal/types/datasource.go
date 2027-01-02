@@ -224,6 +224,8 @@ func (s *SyncLog) BeforeCreate(tx *gorm.DB) error {
 // included in API responses — handlers serialize via dto.NewDataSourceResponse
 // which strips the Credentials map by construction.
 type DataSourceConfig struct {
+	GitSync *GitSyncPolicy `json:"git_sync,omitempty"`
+
 	// Common fields applicable to most connectors
 	Type string `json:"type"`
 

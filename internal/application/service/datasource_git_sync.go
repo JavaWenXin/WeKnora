@@ -1,0 +1,190 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+
+	"github.com/Tencent/WeKnora/internal/datasource"
+	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
+	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
+	"github.com/Tencent/WeKnora/internal/utils"
+)
+
+func prepareGitPolicy(ctx context.Context, cfg *types.DataSourceConfig) error {
+	policy := cfg.GitSync
+	if policy == nil {
+		return nil
+	}
+	if policy.Mode == "manual" {
+		if policy.Schedule != "" || policy.SyncDeletions != nil && *policy.SyncDeletions {
+			return datasource.ErrInvalidConfig
+		}
+		cfg.GitSync = nil
+		return nil
+	}
+	if policy.Mode != "automatic" {
+		return datasource.ErrInvalidConfig
+	}
+	switch policy.Schedule {
+	case "":
+		policy.Schedule = "0 */30 * * * *"
+	case "0 */5 * * * *", "0 */15 * * * *", "0 */30 * * * *", "0 0 * * * *", "0 0 */6 * * *", "0 0 */12 * * *", "0 0 2 * * *":
+	default:
+		return datasource.ErrInvalidConfig
+	}
+	if policy.SyncDeletions == nil {
+		policy.SyncDeletions = new(true)
+	}
+	policy.AuthorizedBy = types.CallerFromContext(ctx).UserID
+	in, out, _, err := previewRules(policy.Include, policy.Exclude)
+	if err != nil {
+		return err
+	}
+	policy.Include, policy.Exclude = in, out
+	return nil
+}
+
+func gitRulesContainToken(policy *types.GitSyncPolicy, token string) bool {
+	if policy == nil || token == "" {
+		return false
+	}
+	for _, rules := range [][]string{policy.Include, policy.Exclude} {
+		for _, rule := range rules {
+			if strings.Contains(rule, token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type gitSettingsChange struct {
+	original, updated *types.DataSource
+	config            *types.DataSourceConfig
+	branchChanged     bool
+}
+
+func (s *DataSourceService) gitSettingsChange(ctx context.Context, id string, req types.GitSyncSettings) (*gitSettingsChange, error) {
+	ds, err := s.readGitSource(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	var cfg types.DataSourceConfig
+	if ds.Type != types.ConnectorTypeGitRepo || !req.SnapshotAuthorized || json.Unmarshal(ds.Config, &cfg) != nil || cfg.Settings == nil {
+		return nil, datasource.ErrInvalidConfig
+	}
+	reader, ok := s.dsRepo.(interfaces.GitPreviewRepository)
+	if !ok {
+		return nil, errGitBindings
+	}
+	if err := reader.CheckGitPreviewMember(ctx, ds.TenantID, types.CallerFromContext(ctx).UserID); err != nil {
+		return nil, err
+	}
+
+	changed := cfg.Settings["branch"] != req.Branch
+	cfg.Settings["branch"] = req.Branch
+	cfg.GitSync = &req.Policy
+	if err := prepareGitPolicy(ctx, &cfg); err != nil {
+		return nil, err
+	}
+	updated := *ds
+	updated.Config, err = json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := updated.ParseConfig()
+	if err != nil || validateGitConfig(ds.Name, parsed) != nil {
+		return nil, datasource.ErrInvalidConfig
+	}
+	if _, _, err := gitrepo.BindingScope(&updated); err != nil {
+		return nil, err
+	}
+	return &gitSettingsChange{original: ds, updated: &updated, config: parsed, branchChanged: changed}, nil
+}
+
+func (s *DataSourceService) PreviewGitSettings(ctx context.Context, id string, req types.GitSyncSettings) (*types.GitPreview, error) {
+	change, err := s.gitSettingsChange(ctx, id, req)
+	if err != nil {
+		return nil, err
+	}
+	p, err := s.previewGitSettings(ctx, change)
+	if err != nil {
+		return nil, err
+	}
+	return s.saveGitPreview(ctx, p)
+}
+
+func (s *DataSourceService) previewGitSettings(ctx context.Context, change *gitSettingsChange) (*types.GitPreview, error) {
+	ds := change.updated
+	include, exclude := []string{"**"}, []string{}
+	if policy := change.config.GitSync; policy != nil {
+		include, exclude = policy.Include, policy.Exclude
+	}
+	p, err := s.computeGitSourcePreview(ctx, ds.ID, include, exclude, nil, change)
+	if err != nil {
+		return nil, err
+	}
+	p.Confirmable = false
+	p.DisableVersion = 0
+	return p, nil
+}
+
+func (s *DataSourceService) ConfigureGitSync(ctx context.Context, id string, req types.GitSyncSettings) (*types.GitSyncPolicy, error) {
+	change, err := s.gitSettingsChange(ctx, id, req)
+	if err != nil {
+		return nil, err
+	}
+	if change.branchChanged {
+		if req.PreviewID == "" {
+			return nil, types.ErrGitPreviewInvalid
+		}
+		saved, err := s.GetGitPreview(ctx, id, req.PreviewID)
+		if err != nil {
+			return nil, err
+		}
+		fresh, err := s.previewGitSettings(ctx, change)
+		if err != nil {
+			return nil, err
+		}
+		if saved.Confirmable || saved.ConfigVersion != fresh.ConfigVersion || saved.BindingVersion != fresh.BindingVersion ||
+			saved.SHA != fresh.SHA || saved.RulesDigest != fresh.RulesDigest || !slices.Equal(saved.Changes, fresh.Changes) {
+			return nil, types.ErrGitPreviewInvalid
+		}
+	}
+	ds := change.original
+	if err := s.dsRepo.PatchSyncSettings(ctx, change.updated, ds.Config, []string{"config"}); err != nil {
+		return nil, err
+	}
+	recordKBActivity(ctx, s.audit, ds.TenantID, ds.KnowledgeBaseID, types.AuditActionDataSourceUpdated, "data_source", id, types.AuditOutcomeSuccess, map[string]any{"type": ds.Type, "changed_fields": []string{"git_sync"}})
+	return change.config.GitSync, nil
+}
+
+func (s *DataSourceService) SyncGitNow(ctx context.Context, id string) (*types.GitPreviewTask, error) {
+	ds, err := s.readGitSource(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := ds.ParseConfig()
+	if err != nil || ds.Type != types.ConnectorTypeGitRepo || cfg == nil || cfg.GitSync == nil ||
+		cfg.GitSync.Mode != "automatic" || cfg.GitSync.AuthorizedBy == "" {
+		return nil, datasource.ErrInvalidConfig
+	}
+	reader, ok := s.dsRepo.(interfaces.GitPreviewRepository)
+	if !ok {
+		return nil, errGitBindings
+	}
+	if err := reader.CheckGitPreviewMember(ctx, ds.TenantID, cfg.GitSync.AuthorizedBy); err != nil {
+		return nil, err
+	}
+	p, err := s.PreviewGit(ctx, id, cfg.GitSync.Include, cfg.GitSync.Exclude)
+	if err != nil {
+		return nil, err
+	}
+	if p.ConfigVersion != gitrepo.ConfigVersion(ds, utils.GetMaxFileSize()) || p.Counts[types.GitRestore] > 0 {
+		return nil, types.ErrGitPreviewInvalid
+	}
+	return s.PublishGit(ctx, id, p.ID, false)
+}
