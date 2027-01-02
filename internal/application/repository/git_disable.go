@@ -56,6 +56,10 @@ func (r *DataSourceRepository) ConsumeGitDisable(ctx context.Context, p *types.G
 	}
 	var task *types.GitPreviewTask
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		waiting, err := gitShouldWait(tx, p.DataSourceID, "")
+		if err != nil {
+			return err
+		}
 		ds, err := lockGitPublication(tx, p.TenantID, p.KnowledgeBaseID, p.DataSourceID)
 		if err != nil {
 			return err
@@ -135,6 +139,9 @@ func (r *DataSourceRepository) ConsumeGitDisable(ctx context.Context, p *types.G
 		}
 		if res.RowsAffected != int64(len(items)) {
 			return types.ErrGitPreviewInvalid
+		}
+		if waiting {
+			return deferGitTask(tx, task)
 		}
 		return nil
 	})

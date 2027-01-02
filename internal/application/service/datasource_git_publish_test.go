@@ -1235,6 +1235,10 @@ func TestGitPublishQueue(t *testing.T) {
 			}
 			if scenario == "disable_rename_failed" {
 				cache.entries[0].Path = "renamed.md"
+				cache.body = "renamed with changes"
+				cache.entries[0].BlobID = strings.Repeat("f", 40)
+				cache.entries[0].FileHash = fmt.Sprintf("%x", md5.Sum([]byte(cache.body)))
+				cache.entries[0].Size = int64(len(cache.body))
 				renamed, err := s.PreviewGit(ctx, f.ds.ID, []string{"**"}, nil)
 				require.NoError(t, err)
 				require.Equal(t, 1, renamed.Counts[types.GitPendingDisable])

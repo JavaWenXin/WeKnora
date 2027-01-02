@@ -240,7 +240,7 @@ func TestGitPreviewHTTP(t *testing.T) {
 	require.NotContains(t, history, "api_key_id")
 	require.NotContains(t, history, "scope_digest")
 	caller.UserID = "other"
-	require.Contains(t, call("GET", "/git/tasks", "", 200), `"total":0`)
+	require.Contains(t, call("GET", "/git/tasks", "", 200), `"total":1`)
 	caller.UserID = "u"
 	caller.Role = types.TenantRoleViewer
 	call("GET", "/git/tasks", "", 404)
@@ -275,7 +275,8 @@ func TestGitPreviewHTTP(t *testing.T) {
 	caller.UserID = "other"
 	other := confirmNext()
 	require.NotContains(t, call("GET", "/git/tasks/latest", "", 200), "previous_failed_preview_id")
-	call("GET", "/git/previews/"+automatic.PreviewID+"/task", "", 404)
+	require.Contains(t, call("GET", "/git/previews/"+automatic.PreviewID+"/task", "", 200), `"retryable":false`)
+	call("GET", "/git/previews/"+automatic.PreviewID, "", 404)
 	caller.UserID = "u"
 	for range 2 {
 		next := confirmNext()

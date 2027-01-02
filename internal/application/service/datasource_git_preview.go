@@ -169,11 +169,17 @@ func validateGitBindings(rows []types.GitBinding) ([]types.GitBinding, error) {
 }
 
 func (s *DataSourceService) computeGitPreview(ctx context.Context, id string, include, exclude []string, separate ...string) (*types.GitPreview, error) {
-	return s.computeGitSourcePreview(ctx, id, include, exclude, separate, nil, false)
+	return s.computeGitSourcePreview(ctx, id, gitPreviewOptions{include: include, exclude: exclude, separate: separate})
 }
 
-func (s *DataSourceService) computeGitSourcePreview(ctx context.Context, id string, include, exclude, separate []string, change *gitSettingsChange, automatic bool) (*types.GitPreview, error) {
-	in, out, rules, err := previewRules(include, exclude)
+type gitPreviewOptions struct {
+	include, exclude, separate []string
+	change                     *gitSettingsChange
+	automatic                  bool
+}
+
+func (s *DataSourceService) computeGitSourcePreview(ctx context.Context, id string, opts gitPreviewOptions) (*types.GitPreview, error) {
+	in, out, rules, err := previewRules(opts.include, opts.exclude)
 	if err != nil {
 		return nil, err
 	}
@@ -185,6 +191,7 @@ func (s *DataSourceService) computeGitSourcePreview(ctx context.Context, id stri
 	if !ok {
 		return nil, errGitBindings
 	}
+	change := opts.change
 	var previous []types.GitBinding
 	limit := utils.GetMaxFileSize()
 	load := func(ctx context.Context) (*types.DataSourceConfig, error) {
@@ -237,7 +244,7 @@ func (s *DataSourceService) computeGitSourcePreview(ctx context.Context, id stri
 	if err != nil {
 		return nil, err
 	}
-	return buildGitPreview(ctx, ds, in, out, limit, m, previous, docs, separate, automatic)
+	return buildGitPreview(ctx, ds, in, out, limit, m, previous, docs, opts.separate, opts.automatic)
 }
 
 func buildGitPreview(ctx context.Context, ds *types.DataSource, in, out []string, limit int64, m gitrepo.ManifestResult, previous []types.GitBinding, docs types.GitDocuments, separate []string, automatic bool) (*types.GitPreview, error) {
@@ -394,6 +401,9 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 	if err != nil || task != nil {
 		return task, err
 	}
+	if p.Automatic && ctx.Value(gitCheckKey{}) == nil {
+		return nil, types.ErrGitPreviewInvalid
+	}
 	if !time.Now().Before(p.ExpiresAt) || !p.Confirmable || p.ZeroMatches && !p.Automatic {
 		return nil, types.ErrGitPreviewInvalid
 	}
@@ -409,7 +419,7 @@ func (s *DataSourceService) confirmGit(ctx context.Context, id, previewID string
 	if task.PublicationVersion == types.GitDisableTaskVersion {
 		return nil, types.ErrGitPreviewInvalid
 	}
-	if created && publish && task.Status == "queued" {
+	if created && publish && (task.Status == "queued" || task.Status == types.GitTaskWaiting) {
 		s.dispatchGit(task, false)
 	}
 	return task, nil

@@ -75,6 +75,11 @@ func (r *DataSourceRepository) StartGitTask(ctx context.Context, id, from string
 		}
 		p, task = auth.GitPreview, *auth.task
 		p.ExecutionGeneration = task.Generation
+		if from == "queued" {
+			if err := applyGitSelection(ctx, tx, ds, auth); err != nil {
+				return err
+			}
+		}
 		if from == "queued" && generation > 0 {
 			return releaseUnwrittenGitClaims(tx, auth)
 		}
@@ -169,8 +174,8 @@ func (r *DataSourceRepository) SetGitResult(ctx context.Context, item types.GitP
 
 func (r *DataSourceRepository) FinishGitTask(ctx context.Context, id, from, status, reason string, generation int) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if from == "running" && status == "completed" {
-			if err := finishGitDisables(ctx, tx, id); err != nil {
+		if from == "running" && reason == "" && (status == "completed" || status == "failed" || status == "partial") {
+			if err := finishGitDisables(ctx, tx, id, status); err != nil {
 				return err
 			}
 		}

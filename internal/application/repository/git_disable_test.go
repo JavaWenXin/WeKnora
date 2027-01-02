@@ -78,7 +78,7 @@ func TestGitDisable(t *testing.T) {
 			reselected.Include = []string{"a.md"}
 			reselected.Changes = []types.GitChange{{Kind: types.GitUnchanged, Path: "a.md", BindingVersion: 1, BlobID: original.Changes[0].BlobID, FileHash: original.Changes[0].FileHash}}
 			require.NoError(t, b.SaveGitPreview(ctx, &reselected))
-			_, err = b.ConsumeGitPreview(ctx, &reselected, false, validate, true)
+			reselectedTask, err := b.ConsumeGitPreview(ctx, &reselected, false, validate, true)
 			require.NoError(t, err)
 			_, err = a.ConsumeGitDisable(ctx, p, paths, validate)
 			require.ErrorIs(t, err, types.ErrGitPreviewInvalid, "same SHA published after preview")
@@ -88,6 +88,7 @@ func TestGitDisable(t *testing.T) {
 			require.NoError(t, a.db.Exec(`INSERT INTO knowledges(id,tenant_id,knowledge_base_id,title,file_name,file_hash,channel) VALUES ('other',1,'kb','b.md','b.md',?,'git_repo')`, second.Changes[0].FileHash).Error)
 			readyGit(t, a, *other, "other")
 			require.NoError(t, a.CompleteGitPath(ctx, *other, "other"))
+			require.NoError(t, a.db.Model(&types.GitPreviewTask{}).Where("id IN ?", []string{id, reselectedTask.ID, secondID}).UpdateColumn("status", "completed").Error)
 			p.ID = uuid.NewString()
 			p.Changes = append(p.Changes, types.GitChange{Kind: types.GitPendingDisable, Path: "b.md", Reason: "outside_selection", BindingVersion: 1})
 			p.Counts[types.GitPendingDisable] = 2

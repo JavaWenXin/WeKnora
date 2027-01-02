@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	gitrepo "github.com/Tencent/WeKnora/internal/datasource/connector/git_repo"
 	"github.com/Tencent/WeKnora/internal/searchutil"
 	"github.com/Tencent/WeKnora/internal/types"
 	"gorm.io/gorm"
@@ -123,6 +124,65 @@ func switchGitVisibility(tx *gorm.DB, p *types.GitPreview, items []gitDisableIte
 		k := &verified[i]
 		if k.EnableStatus != to || !k.UpdatedAt.Equal(now) || searchutil.IsDisabledGitKnowledge(k) != (to == "disabled") {
 			return types.ErrGitPreviewInvalid
+		}
+	}
+	return nil
+}
+
+const gitSelectionPending = "selection_pending"
+
+func applyGitSelection(ctx context.Context, tx *gorm.DB, ds *types.DataSource, a *gitAuthorization) error {
+	var pending []gitResultRow
+	if err := tx.Table("git_publish_results").Where("task_id=? AND status='queued' AND reason=?", a.task.ID, gitSelectionPending).Find(&pending).Error; err != nil || len(pending) == 0 {
+		return err
+	}
+	p, _, err := loadGitPreview(tx, a.GitPreview)
+	if err != nil {
+		return err
+	}
+	rows, err := gitBindings(tx, ds)
+	if err != nil {
+		return err
+	}
+	docs, err := gitPreviewDocuments(ctx, tx, ds, rows)
+	if err != nil {
+		return err
+	}
+	previous := make(map[string]types.GitBinding, len(rows))
+	for _, b := range rows {
+		previous[b.Path] = b
+	}
+	if err := restoreGitSelection(ctx, tx, ds, p, a.task, previous); err != nil {
+		return err
+	}
+	repo, branch, err := gitrepo.BindingScope(ds)
+	if err != nil {
+		return err
+	}
+	for _, row := range pending {
+		if row.decode(a.task.ScopeDigest) != nil {
+			return types.ErrGitPreviewInvalid
+		}
+		updates := map[string]any{"status": "completed", "reason": row.GitChange.Reason}
+		switch row.Kind {
+		case types.GitRenamed:
+			b := previous[row.PreviousPath]
+			if _, exists := previous[row.Path]; exists || gitrepo.Conflict(docs, ds.ID, gitrepo.ExternalID(repo, branch, row.Path), types.GitBinding{}, row.GitChange) != "" || gitrepo.Conflict(docs, ds.ID, b.ExternalID, b, types.GitChange{Path: b.Path, Kind: types.GitPendingDisable}) != "" {
+				return types.ErrGitPreviewInvalid
+			}
+			if err := renameGitDocument(tx, ds, p, row.GitChange, b, &row.GitPublishResult); err != nil {
+				return err
+			}
+			updates["reason"], updates["knowledge_id"], updates["external_id"], updates["published_sha"], updates["source_url"] = row.Reason, row.KnowledgeID, row.ExternalID, row.PublishedSHA, row.SourceURL
+		case types.GitRestore:
+			if previous[row.Path].KnowledgeID != row.KnowledgeID {
+				return types.ErrGitPreviewInvalid
+			}
+		default:
+			return types.ErrGitPreviewInvalid
+		}
+		if err := gitCAS(tx.Table("git_publish_results").Where("task_id=? AND ordinal=? AND reason=?", a.task.ID, row.Ordinal, gitSelectionPending).Updates(updates)); err != nil {
+			return err
 		}
 	}
 	return nil

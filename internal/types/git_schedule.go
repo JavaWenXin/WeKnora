@@ -2,18 +2,39 @@ package types
 
 import "time"
 
+type GitCheckActor struct {
+	User string `json:"user,omitempty"`
+	Key  uint64 `json:"key,omitempty"`
+}
+
 type GitRetry struct {
+	GitCheckActor
 	TaskID     string    `json:"task_id,omitempty"`
 	Generation int       `json:"generation,omitempty"`
 	At         time.Time `json:"at"`
 	Count      int       `json:"count"`
-	User       string    `json:"user,omitempty"`
-	Key        uint64    `json:"key,omitempty"`
 	Target     string    `json:"target,omitempty"`
 	Version    string    `json:"version"`
 }
 
+const (
+	GitTaskWaiting     = "waiting"
+	GitTaskQueued      = "queued"
+	GitCheckUnchanged  = "unchanged"
+	GitCheckFailed     = "failed"
+	GitCheckCompleted  = "completed"
+	GitCheckPublishing = "publishing"
+	GitChecking        = "checking"
+	GitCheckPreview    = "preview"
+	GitTriggerManual   = "manual"
+	GitTriggerSystem   = "system"
+	GitRetryPending    = "git_retry_pending"
+	GitRetryExhausted  = "git_retry_exhausted"
+	GitCheckFailure    = "git_check_failed"
+)
+
 type GitCheckState struct {
+	Active       *GitRetry `json:"active,omitempty"`
 	PreviewID    string    `json:"preview_id,omitempty"`
 	Retry        *GitRetry `json:"retry,omitempty"`
 	CheckedAt    time.Time `json:"checked_at"`
@@ -31,10 +52,9 @@ type GitCheckState struct {
 }
 
 type GitCheck struct {
+	GitCheckActor
 	Publication *GitPreviewTask
 	Target      string
-	User        string
-	Key         uint64
 	Source      DataSource
 	State       GitCheckState
 }

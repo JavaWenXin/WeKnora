@@ -197,13 +197,20 @@ func (h *DataSourceHandler) ConfirmGit(c *gin.Context) {
 	c.JSON(http.StatusOK, task)
 }
 
-func (h *DataSourceHandler) ReconcileGit(c *gin.Context) {
+func gitEmptyBody(c *gin.Context) bool {
 	var req *struct{}
 	if !gitBody(c, &req) {
-		return
+		return false
 	}
 	if req == nil {
 		gitPreviewError(c, datasource.ErrInvalidConfig)
+		return false
+	}
+	return true
+}
+
+func (h *DataSourceHandler) ReconcileGit(c *gin.Context) {
+	if !gitEmptyBody(c) {
 		return
 	}
 	p, task, err := h.service.ReconcileGit(c.Request.Context(), c.Param("id"))
@@ -219,12 +226,7 @@ func (h *DataSourceHandler) ReconcileGit(c *gin.Context) {
 }
 
 func (h *DataSourceHandler) SyncGitNow(c *gin.Context) {
-	var req *struct{}
-	if !gitBody(c, &req) {
-		return
-	}
-	if req == nil {
-		gitPreviewError(c, datasource.ErrInvalidConfig)
+	if !gitEmptyBody(c) {
 		return
 	}
 	task, err := h.service.SyncGitNow(c.Request.Context(), c.Param("id"))

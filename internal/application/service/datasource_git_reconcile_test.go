@@ -75,6 +75,7 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	images, err := gallery.ListImagesByKnowledgeBaseID(h.writeCtx(), h.kb.ID, &types.Pagination{}, nil)
 	require.NoError(t, err)
 	require.True(t, images.Data.([]types.ImageAsset)[0].BodyReadOnly)
+	require.ErrorContains(t, h.svc.UpdateImageInfo(h.writeCtx(), first, "ocr", `[{"caption":"edited","ocr_text":"edited"}]`), "Git 文档正文只读")
 	hits := h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body)
 	require.Len(t, hits, 1)
 	require.Equal(t, first, hits[0].KnowledgeID)
@@ -212,13 +213,36 @@ func TestGitReconcileRetrieval(t *testing.T) {
 	view, err = s.GetGitTask(ctx, ds.ID, againTask.PreviewID, 1, 10)
 	require.NoError(t, err)
 	require.Equal(t, types.GitUnchanged, view.Results[0].Kind)
+	_, err = s.ConfigureGitSync(ctx, ds.ID, types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "manual"}})
+	require.NoError(t, err)
+	other.Path = "docs/manual.md"
+	cache.entries = []gitrepo.Entry{other}
+	moved, err := s.PreviewGit(ctx, ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, moved.Counts[types.GitRenamed])
+	blocker, err := s.dsRepo.(*repository.DataSourceRepository).ReserveGitChecks(ctx, time.Now(), ds.ID, false)
+	require.NoError(t, err)
+	require.Len(t, blocker, 1)
+	task, err = s.PublishGit(ctx, ds.ID, moved.ID, false)
+	require.NoError(t, err)
+	require.Empty(t, h.queue.takeTasks(types.TypeGitPublication))
+	beforeMove, err := s.PreviewGit(ctx, ds.ID, []string{"**"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, moved.Changes, beforeMove.Changes)
+	require.NoError(t, s.dsRepo.(*repository.DataSourceRepository).FinishGitCheck(ctx, blocker[0], types.GitCheckFailure))
+	require.NoError(t, s.CheckGitSchedules(t.Context(), time.Now()))
+	process()
+	view, err = s.GetGitTask(ctx, ds.ID, task.PreviewID, 1, 10)
+	require.NoError(t, err)
+	require.Equal(t, another, view.Results[0].KnowledgeID)
+	require.Empty(t, h.queue.takeTasks(types.TypeDocumentProcess))
 	settings := types.GitSyncSettings{Branch: "main", SnapshotAuthorized: true, Policy: types.GitSyncPolicy{Mode: "automatic", Include: []string{"atlas.md"}}}
 	cache.entries = []gitrepo.Entry{}
 	_, err = s.ConfigureGitSync(ctx, ds.ID, settings)
 	require.ErrorIs(t, err, types.ErrGitPreviewInvalid)
 	impact, err := s.PreviewGitSettings(ctx, ds.ID, settings)
 	require.NoError(t, err)
-	require.Equal(t, []string{"docs/moved.md"}, impact.ScopeRemoved)
+	require.Equal(t, []string{"docs/manual.md"}, impact.ScopeRemoved)
 	require.Len(t, h.vectorSearchWithModel(h.kb.EmbeddingModelID, cache.body), 1)
 	settings.PreviewID = impact.ID
 	cache.head = strings.Repeat("4", 40)
@@ -402,6 +426,26 @@ func TestGitGuardSurvivesOrdinaryPublication(t *testing.T) {
 	cache.entries = entries[:40]
 	initial := reconcile(40)
 	require.Len(t, initial.Results, 40)
+	require.NoError(t, h.db.Exec("UPDATE git_bindings SET manually_modified=true WHERE path='01.md'").Error)
+	cache.entries = entries[1:40]
+	mixedDeletion := reconcile(0)
+	require.Equal(t, types.GitConflict, mixedDeletion.Results[1].Kind)
+	require.Equal(t, "disabled", mixedDeletion.Results[0].Status)
+	require.NoError(t, h.db.Exec("UPDATE git_bindings SET manually_modified=false WHERE path='01.md'").Error)
+	cache.entries = entries[:40]
+	reconcile(0)
+	require.NoError(t, h.db.Exec("UPDATE chunks SET index_status='failed' WHERE knowledge_id=?", initial.Results[1].KnowledgeID).Error)
+	cache.entries = entries[1:40]
+	_, repair, err := s.ReconcileGit(ctx, ds.ID)
+	require.NoError(t, err)
+	run()
+	repairView, err := s.GetGitTask(ctx, ds.ID, repair.PreviewID, 1, 100)
+	require.NoError(t, err)
+	require.Equal(t, "target_unhealthy", repairView.Results[1].Reason)
+	require.Equal(t, "disabled", repairView.Results[0].Status)
+	require.NoError(t, h.db.Exec("UPDATE chunks SET index_status='ready' WHERE knowledge_id=?", initial.Results[1].KnowledgeID).Error)
+	cache.entries = entries[:40]
+	reconcile(0)
 	cache.head = strings.Repeat("2", 40)
 	cache.entries = entries[12:]
 	_, pending, err := s.ReconcileGit(ctx, ds.ID)

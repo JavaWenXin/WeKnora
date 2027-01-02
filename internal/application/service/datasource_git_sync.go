@@ -88,6 +88,7 @@ func (s *DataSourceService) gitSettingsChange(ctx context.Context, id string, re
 	changed := cfg.Settings["branch"] != req.Branch
 	cfg.Settings["branch"] = req.Branch
 	previous := cfg.GitSync
+	enabling := previous == nil
 	cfg.GitSync = &req.Policy
 	if err := prepareGitPolicy(ctx, &cfg); err != nil {
 		return nil, err
@@ -110,7 +111,17 @@ func (s *DataSourceService) gitSettingsChange(ctx context.Context, id string, re
 	if _, _, err := gitrepo.BindingScope(&updated); err != nil {
 		return nil, err
 	}
-	rulesChanged := previous != nil && cfg.GitSync != nil && (!slices.Equal(previous.Include, cfg.GitSync.Include) || !slices.Equal(previous.Exclude, cfg.GitSync.Exclude))
+	if previous == nil {
+		previous = &types.GitSyncPolicy{Include: []string{"**"}}
+	}
+	rulesChanged := cfg.GitSync != nil && (!slices.Equal(previous.Include, cfg.GitSync.Include) || !slices.Equal(previous.Exclude, cfg.GitSync.Exclude))
+	if enabling && rulesChanged && !changed && req.PreviewID == "" {
+		bindings, err := reader.ReadGitBranchBindings(ctx, ds)
+		if err != nil {
+			return nil, err
+		}
+		rulesChanged = slices.ContainsFunc(bindings, func(b types.GitBinding) bool { return b.Owned })
+	}
 	return &gitSettingsChange{rulesChanged: rulesChanged, original: ds, updated: &updated, config: parsed, branchChanged: changed}, nil
 }
 
@@ -132,7 +143,7 @@ func (s *DataSourceService) previewGitSettings(ctx context.Context, change *gitS
 	if policy := change.config.GitSync; policy != nil {
 		include, exclude = policy.Include, policy.Exclude
 	}
-	p, err := s.computeGitSourcePreview(ctx, ds.ID, include, exclude, nil, change, false)
+	p, err := s.computeGitSourcePreview(ctx, ds.ID, gitPreviewOptions{include: include, exclude: exclude, change: change})
 	if err != nil {
 		return nil, err
 	}
@@ -141,10 +152,8 @@ func (s *DataSourceService) previewGitSettings(ctx context.Context, change *gitS
 		if err != nil {
 			return nil, err
 		}
-		for _, c := range p.Changes {
-			if c.Kind == types.GitPendingDisable && !rules.Match(c.Path) {
-				p.ScopeRemoved = append(p.ScopeRemoved, c.Path)
-			}
+		for _, c := range rules.RemovedFromScope(p.Changes) {
+			p.ScopeRemoved = append(p.ScopeRemoved, c.Path)
 		}
 	}
 	p.Confirmable = false
@@ -271,7 +280,7 @@ func (s *DataSourceService) publishGitSnapshot(ctx context.Context, ds *types.Da
 	if err := reader.CheckGitPreviewMember(ctx, ds.TenantID, cfg.GitSync.AuthorizedBy); err != nil {
 		return nil, err
 	}
-	p, err := s.computeGitSourcePreview(ctx, id, cfg.GitSync.Include, cfg.GitSync.Exclude, nil, nil, true)
+	p, err := s.computeGitSourcePreview(ctx, id, gitPreviewOptions{include: cfg.GitSync.Include, exclude: cfg.GitSync.Exclude, automatic: true})
 	if err != nil {
 		return nil, err
 	}
@@ -284,6 +293,9 @@ func (s *DataSourceService) publishGitSnapshot(ctx context.Context, ds *types.Da
 	}
 	if err := store.CheckGitActor(ctx, ds, cfg.GitSync.AuthorizedBy, 0); err != nil {
 		return nil, err
+	}
+	if len(p.Changes) == 0 {
+		return &types.GitPreviewTask{Status: types.GitCheckUnchanged}, nil
 	}
 	if _, err := s.saveGitPreview(ctx, p); err != nil {
 		return nil, err

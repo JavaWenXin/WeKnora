@@ -27,7 +27,7 @@ func (s *Scheduler) StartGitSchedules(ctx context.Context, check func(context.Co
 			logger.Warnf(ctx, "Git schedule check failed: %v", err)
 		}
 	}
-	job := cron.SkipIfStillRunning(cron.DefaultLogger)(cron.FuncJob(run))
+	job := cron.FuncJob(run)
 	id, err := s.cron.AddJob("0 * * * * *", job)
 	if err != nil {
 		return err

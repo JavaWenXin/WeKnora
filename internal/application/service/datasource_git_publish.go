@@ -90,8 +90,21 @@ func (s *DataSourceService) GetGitTask(ctx context.Context, id, preview string, 
 		}
 	}
 	t, err := store.LoadGitTask(ctx, scope)
+	shared := errors.Is(err, datasource.ErrDataSourceNotFound)
+	if shared {
+		history, ok := store.(interface {
+			GitHistoryTask(context.Context, *types.DataSource, string) (*types.GitPreviewTask, error)
+		})
+		if !ok {
+			return nil, err
+		}
+		t, err = history.GitHistoryTask(ctx, ds, preview)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if t.Status == types.GitTaskWaiting {
+		t.Status = "queued"
 	}
 	v := &types.GitTaskView{GitPreviewTask: *t, SHA: t.CommitSHA, Total: t.ChangeCount, Page: page, PageSize: size, Results: []types.GitPublishResult{}}
 	if t.Status == "pending" || page < 1 || size < 1 || size > 100 || page-1 > t.ChangeCount/size {
@@ -105,16 +118,20 @@ func (s *DataSourceService) GetGitTask(ctx context.Context, id, preview string, 
 	if err != nil {
 		return nil, err
 	}
-	v.PreviousFailedPreviewID, err = store.GitTaskPreviewBefore(ctx, scope, t)
-	if err != nil {
-		return nil, err
+	if !shared {
+		v.PreviousFailedPreviewID, err = store.GitTaskPreviewBefore(ctx, scope, t)
+		if err != nil {
+			return nil, err
+		}
+		if t.PublicationVersion != types.GitDisableTaskVersion {
+			store.MarkGitRetries(ctx, ds, t, v.Results)
+		}
 	}
-	if t.PublicationVersion == types.GitDisableTaskVersion {
-		return v, nil
-	}
-	store.MarkGitRetries(ctx, ds, t, v.Results)
 	for i := range v.Results {
 		r := &v.Results[i]
+		if shared {
+			r.Retryable = false
+		}
 
 		if r.Reason == "disable_after_index" && (t.Status == "failed" || t.Status == "partial") {
 			r.Reason = "index_unverified"
@@ -133,6 +150,10 @@ type gitJob struct {
 }
 
 func (s *DataSourceService) dispatchGit(t *types.GitPreviewTask, check bool) {
+	if t.Status == types.GitTaskWaiting {
+		t.Status = "queued"
+		return
+	}
 	_ = s.enqueueGit(gitJob{ID: t.ID, Disable: t.PublicationVersion == types.GitDisableTaskVersion, Check: check, Generation: t.Generation})
 }
 

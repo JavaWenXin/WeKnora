@@ -132,6 +132,9 @@ func loadGitPreview(db *gorm.DB, scope *types.GitPreview) (*types.GitPreview, *t
 	if err := db.Where("preview_id=?", p.ID).Take(&task).Error; err != nil {
 		return nil, nil, err
 	}
+	if task.Status == types.GitTaskWaiting {
+		task.Status = "queued"
+	}
 	task.CreatedAt = task.CreatedAt.UTC()
 	return &p, &task, nil
 }
@@ -311,6 +314,14 @@ func gitBindings(db *gorm.DB, ds *types.DataSource) ([]types.GitBinding, error) 
 func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.GitPreview, confirmRemoval bool, validate func(*types.DataSource, []types.GitBinding, types.GitDocuments) error, publish ...bool) (*types.GitPreviewTask, error) {
 	var task *types.GitPreviewTask
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		waiting := false
+		if !p.Automatic && len(publish) == 1 && publish[0] {
+			var err error
+			waiting, err = gitShouldWait(tx, p.DataSourceID, "")
+			if err != nil {
+				return err
+			}
+		}
 		// SQLite 在第一次读取前取得写锁，避免两个读事务同时升级。
 		if tx.Dialector.Name() == "sqlite" {
 			if err := tx.Exec("UPDATE git_previews SET id=id WHERE id=?", p.ID).Error; err != nil {
@@ -403,10 +414,12 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 				previous[b.Path] = b
 			}
 		}
-		if p.Automatic {
+		if p.Automatic || p.Counts[types.GitRenamed] > 0 {
 			if err := authorizeGitActor(ctx, tx, &ds, p, task.APIKeyID); err != nil {
 				return err
 			}
+		}
+		if p.Automatic {
 			if err := authorizeGitVisibility(ctx, tx, &ds, p); err != nil {
 				return err
 			}
@@ -414,8 +427,10 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 		if err := trackGitDisableApproval(tx, p, previous); err != nil {
 			return err
 		}
-		if err := restoreGitSelection(ctx, tx, &ds, p, task, previous); err != nil {
-			return err
+		if !waiting {
+			if err := restoreGitSelection(ctx, tx, &ds, p, task, previous); err != nil {
+				return err
+			}
 		}
 		results := make([]gitResultRow, len(p.Changes))
 		for i, c := range p.Changes {
@@ -440,7 +455,9 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 				results[i].PathDigest = gitPathDigest(c.Path)
 			}
 			results[i].GitPublishResult = types.GitPublishResult{TaskID: task.ID, Ordinal: i, Status: status, Reason: c.Reason}
-			if c.Kind == types.GitRenamed {
+			if waiting && (c.Kind == types.GitRenamed || c.Kind == types.GitRestore) {
+				results[i].Status, results[i].Reason = "queued", gitSelectionPending
+			} else if c.Kind == types.GitRenamed {
 				if err := renameGitDocument(tx, &ds, p, c, previous[c.PreviousPath], &results[i].GitPublishResult); err != nil {
 					return err
 				}
@@ -469,7 +486,13 @@ func (r *DataSourceRepository) ConsumeGitPreview(ctx context.Context, p *types.G
 		if err := tx.Table("git_publish_results").CreateInBatches(results, 50).Error; err != nil {
 			return err
 		}
-		return initGitCheckpoint(tx, p, task)
+		if err := initGitCheckpoint(tx, p, task); err != nil {
+			return err
+		}
+		if waiting {
+			return deferGitTask(tx, task)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err

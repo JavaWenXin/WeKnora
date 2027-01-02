@@ -16,7 +16,7 @@ func gitPreviewDocuments(ctx context.Context, tx *gorm.DB, ds *types.DataSource,
 	if err != nil || len(docs.External) == 0 {
 		return docs, err
 	}
-	if preserveGitTags(ds) {
+	if len(bindings) > 0 {
 		byPath := make(map[string]*types.GitBinding, len(bindings))
 		for i := range bindings {
 			b := &bindings[i]

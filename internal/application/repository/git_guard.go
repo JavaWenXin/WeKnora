@@ -26,10 +26,16 @@ func authorizeGitVisibility(ctx context.Context, tx *gorm.DB, ds *types.DataSour
 	return authorizeGitActor(ctx, tx, ds, &actor, 0)
 }
 
-func finishGitDisables(ctx context.Context, tx *gorm.DB, id string) error {
+func finishGitDisables(ctx context.Context, tx *gorm.DB, id, status string) error {
 	var count int64
 	if err := tx.Model(&types.GitPublishResult{}).Where("task_id=? AND status='skipped' AND reason='disable_after_index'", id).Count(&count).Error; err != nil || count == 0 {
 		return err
+	}
+	if status != "completed" {
+		var blockers int64
+		if err := tx.Model(&types.GitPublishResult{}).Where("task_id=? AND status NOT IN ('completed','skipped','disabled') AND NOT (status='failed' AND attempt=0 AND reason IN ('target_missing','target_unhealthy'))", id).Count(&blockers).Error; err != nil || blockers != 0 {
+			return err
+		}
 	}
 	header, _, err := gitTaskHeader(tx.Where("t.id=?", id))
 	if err != nil {
@@ -163,17 +169,14 @@ func (r *DataSourceRepository) ApplyGitScope(ctx context.Context, original, upda
 		if err != nil {
 			return err
 		}
-		selected := []types.GitChange{}
-		for _, c := range p.Changes {
-			if c.Kind == types.GitPendingDisable && !rules.Match(c.Path) {
-				if len(selected) >= len(p.ScopeRemoved) || p.ScopeRemoved[len(selected)] != c.Path {
-					return types.ErrGitPreviewInvalid
-				}
-				selected = append(selected, c)
-			}
-		}
+		selected := rules.RemovedFromScope(p.Changes)
 		if len(selected) == 0 || len(selected) != len(p.ScopeRemoved) {
 			return types.ErrGitPreviewInvalid
+		}
+		for i, c := range selected {
+			if c.Path != p.ScopeRemoved[i] {
+				return types.ErrGitPreviewInvalid
+			}
 		}
 		now := time.Now().UTC().Truncate(time.Microsecond)
 		if err := gitCAS(tx.Table("git_previews").Where("id=? AND consumed_at IS NULL AND expires_at>?", p.ID, now).Update("consumed_at", now)); err != nil {

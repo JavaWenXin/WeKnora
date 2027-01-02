@@ -12,10 +12,15 @@ func planGitVisibility(ds *types.DataSource, p *types.GitPreview, bindings map[s
 	if err != nil {
 		return err
 	}
+	rules, err := gitrepo.CompileRules(p.Include, p.Exclude)
+	if err != nil {
+		return err
+	}
 	if cfg == nil || cfg.GitSync == nil || cfg.GitSync.Mode != "automatic" {
 		if automatic {
 			return types.ErrGitPreviewInvalid
 		}
+		detectGitRenames(p, rules, bindings)
 		return nil
 	}
 	policy := cfg.GitSync
@@ -25,10 +30,6 @@ func planGitVisibility(ds *types.DataSource, p *types.GitPreview, bindings map[s
 		}
 		p.DisableVersion = 0
 		return nil
-	}
-	rules, err := gitrepo.CompileRules(p.Include, p.Exclude)
-	if err != nil {
-		return err
 	}
 	if automatic {
 		detectGitRenames(p, rules, bindings)
@@ -40,7 +41,11 @@ func planGitVisibility(ds *types.DataSource, p *types.GitPreview, bindings map[s
 		}
 	}
 	held := false
+	conflictedBlobs := map[string]bool{}
 	for _, c := range p.Changes {
+		if c.Kind == types.GitConflict && c.BlobID != "" {
+			conflictedBlobs[c.BlobID] = true
+		}
 		if c.Kind == types.GitPendingDisable && rules.Match(c.Path) {
 			held = held || bindings[c.Path].DisableApprovalPending
 			missing++
@@ -71,7 +76,7 @@ func planGitVisibility(ds *types.DataSource, p *types.GitPreview, bindings map[s
 			c.Reason = "source_deleted"
 		case p.Guarded:
 			c.Reason = "approval_required"
-		case !bindings[c.Path].FingerprintVerified || p.Counts[types.GitConflict] > 0 || p.DisableVersion == 0:
+		case !bindings[c.Path].FingerprintVerified || conflictedBlobs[bindings[c.Path].BlobID] || p.DisableVersion == 0:
 			c.Reason = "index_unverified"
 		default:
 			c.Reason = "disable_after_index"
@@ -87,7 +92,7 @@ func detectGitRenames(p *types.GitPreview, rules *gitrepo.Rules, bindings map[st
 	old := map[string][]types.GitBinding{}
 	added := map[string]int{}
 	for _, c := range p.Changes {
-		if c.Kind == types.GitAdded {
+		if c.Kind == types.GitAdded || c.Kind == types.GitConflict {
 			added[c.BlobID]++
 		}
 		if c.Kind == types.GitPendingDisable && rules.Match(c.Path) {

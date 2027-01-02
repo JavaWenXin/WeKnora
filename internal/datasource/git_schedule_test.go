@@ -43,3 +43,30 @@ func TestGitNativeScheduleLifecycle(t *testing.T) {
 		require.EqualValues(t, 2, checks.Load())
 	})
 }
+
+func TestGitSlowCheckDoesNotBlockDueRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		scheduler := NewScheduler(newFakeDataSourceRepo(), newFakeSyncLogRepo(), &fakeTaskEnqueuer{})
+		require.NoError(t, scheduler.Start(ctx))
+		defer scheduler.Stop()
+		start := time.Now()
+		due := start.Add(5 * time.Minute)
+		runs := make(chan time.Duration, 8)
+		require.NoError(t, scheduler.StartGitSchedules(ctx, func(ctx context.Context, now time.Time) error {
+			if now.Equal(start.Add(4 * time.Minute)) {
+				time.Sleep(4 * time.Minute)
+			}
+			if !now.Before(due) {
+				runs <- time.Since(due)
+			}
+			return nil
+		}))
+		synctest.Wait()
+		time.Sleep(8 * time.Minute)
+		synctest.Wait()
+		require.NotEmpty(t, runs)
+		require.Zero(t, <-runs)
+	})
+}
