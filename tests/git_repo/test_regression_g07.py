@@ -143,6 +143,17 @@ class G07(unittest.TestCase):
             self.reject(True)
         self.assertEqual(json.loads((self.p / 'base').read_text())['rows'][0]['candidate_count'], 32)
 
+    def test_loopback_fixture_requires_one_pinned_origin(self):
+        docs = list(self.t['git']['docs'].values())
+        for doc in docs:
+            doc['source_url'] = doc['source_url'].replace('corpus.test', '127.0.0.1:19443')
+        self.reject()
+        self.t['fixture_origin'] = 'https://127.0.0.1:19443'
+        with patch.dict(docs[0], source_url=docs[0]['source_url'].replace('19443', '19444')):
+            self.reject()
+        with patch.object(r, 'g07_request', return_value=self.response(True)):
+            self.invoke()
+
     def test_missing_config(self):
         for side in ('manual', 'git'):
             self.t[side]['config'] = {'dimension': 1024}
