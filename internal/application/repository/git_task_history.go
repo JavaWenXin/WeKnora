@@ -3,7 +3,10 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
+
+	"github.com/Tencent/WeKnora/internal/datasource"
 
 	"github.com/Tencent/WeKnora/internal/types"
 	"gorm.io/gorm"
@@ -25,11 +28,10 @@ func sourceGitTasks(tx *gorm.DB, ds *types.DataSource) *gorm.DB {
 }
 
 func createGitTask(tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, t *types.GitPreviewTask) error {
-	t.TriggerType, t.AuthorizedBy = "manual", p.UserID
+	t.TriggerType, t.AuthorizedBy = types.GitTriggerManual, p.UserID
 	if p.Automatic {
-		var check types.GitCheckState
-		if json.Unmarshal(ds.LastSyncResult, &check) == nil && check.Lease != "" {
-			t.TriggerType, t.AuthorizedBy = check.Trigger, check.AuthorizedBy
+		if err := attachGitPublication(tx, ds, p, t); err != nil {
+			return err
 		}
 	}
 	if t.Status == "completed" {
@@ -52,7 +54,7 @@ func (r *DataSourceRepository) GitHistory(ctx context.Context, ds *types.DataSou
 	}
 	tx := r.db.WithContext(ctx)
 	view := &types.GitHistory{Tasks: []types.GitHistoryTask{}, Alerts: []string{}}
-	q := sourceGitTasks(tx, ds).Where("p.user_id=?", user).Where("COALESCE(t.finished_at,t.created_at)>=? OR t.status IN ('queued','running','processing')", time.Now().UTC().AddDate(0, 0, -gitHistoryDays))
+	q := recentGitTasks(tx, ds)
 	if err := q.Count(&view.Total).Error; err != nil {
 		return nil, err
 	}
@@ -76,6 +78,9 @@ func (r *DataSourceRepository) GitHistory(ctx context.Context, ds *types.DataSou
 			row.Counts = map[string]int{types.GitPendingDisable: row.ChangeCount}
 		} else if err := json.Unmarshal([]byte(row.CountsJSON), &row.Counts); err != nil {
 			return nil, err
+		}
+		if row.Status == types.GitTaskWaiting {
+			row.Status = "queued"
 		}
 		view.Tasks = append(view.Tasks, row.GitHistoryTask)
 	}
@@ -118,9 +123,9 @@ func (r *DataSourceRepository) GitAlerts(ctx context.Context, ds *types.DataSour
 	tx := r.db.WithContext(ctx)
 	alerts := []string{}
 	switch ds.ErrorMessage {
-	case GitAuthorizationFailed, "git_retry_exhausted", "git_check_failed":
+	case GitAuthorizationFailed, types.GitRetryExhausted, types.GitCheckFailure:
 		alerts = append(alerts, ds.ErrorMessage)
-	case "", "git_retry_pending":
+	case "", types.GitRetryPending:
 	default:
 		if ds.Status == types.DataSourceStatusPaused {
 			alerts = append(alerts, "git_paused")
@@ -146,4 +151,43 @@ func (r *DataSourceRepository) GitAlerts(ctx context.Context, ds *types.DataSour
 		alerts = append(alerts, "conflict")
 	}
 	return alerts, nil
+}
+
+func recentGitTasks(tx *gorm.DB, ds *types.DataSource) *gorm.DB {
+	return sourceGitTasks(tx, ds).Where("COALESCE(t.finished_at,t.created_at)>=? OR t.status IN ('queued','running','processing','waiting')", time.Now().UTC().AddDate(0, 0, -gitHistoryDays))
+}
+
+func (r *DataSourceRepository) GitHistoryTask(ctx context.Context, ds *types.DataSource, previewID string) (*types.GitPreviewTask, error) {
+	if err := r.CheckGitPreviewMember(ctx, ds.TenantID, types.CallerFromContext(ctx).UserID); err != nil {
+		return nil, err
+	}
+	db := r.db.WithContext(ctx)
+	var row struct {
+		types.GitPreviewTask
+		UserID string
+	}
+	if err := recentGitTasks(db, ds).Where("p.id=?", previewID).Select("t.*,p.user_id").Take(&row).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, datasource.ErrDataSourceNotFound
+		}
+		return nil, err
+	}
+	if row.PublicationVersion == types.GitDisableTaskVersion {
+		scope := &types.GitPreview{ID: previewID, TenantID: ds.TenantID, KnowledgeBaseID: ds.KnowledgeBaseID, DataSourceID: ds.ID, UserID: row.UserID}
+		task, _, err := loadDisableTask(db, scope)
+		return task, err
+	}
+	_, task, err := gitTaskHeader(db.Where("t.id=?", row.ID))
+	return task, err
+}
+
+func attachGitPublication(tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, t *types.GitPreviewTask) error {
+	var check types.GitCheckState
+	if json.Unmarshal(ds.LastSyncResult, &check) != nil || check.Lease == "" || check.Active == nil || check.Active.Target != p.SHA || check.Active.Version != p.ConfigVersion {
+		return types.ErrGitClaimInvalid
+	}
+	t.TriggerType, t.AuthorizedBy = check.Trigger, check.AuthorizedBy
+	check.Active, check.Retry = nil, nil
+	check.TaskID, check.SHA, check.Version, check.Status = t.ID, p.SHA, p.ConfigVersion, types.GitCheckPublishing
+	return saveGitCheck(tx, ds, check)
 }

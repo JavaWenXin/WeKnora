@@ -11,7 +11,7 @@ import (
 )
 
 func renameGitDocument(tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, c types.GitChange, b types.GitBinding, result *types.GitPublishResult) error {
-	if !p.Automatic || !b.FingerprintVerified || !b.Owned || b.DataSourceID != ds.ID || b.Path != c.PreviousPath || b.Version != c.BindingVersion || b.BlobID != c.BlobID || b.FileHash != c.FileHash || b.IntentID != "" || b.DisabledTaskID != "" {
+	if !b.FingerprintVerified || !b.Owned || b.DataSourceID != ds.ID || b.Path != c.PreviousPath || b.Version != c.BindingVersion || b.BlobID != c.BlobID || b.FileHash != c.FileHash || b.IntentID != "" || b.DisabledTaskID != "" {
 		return types.ErrGitPreviewInvalid
 	}
 	cfg, err := ds.ParseConfig()

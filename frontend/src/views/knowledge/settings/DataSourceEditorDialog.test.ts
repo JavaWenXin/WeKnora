@@ -149,6 +149,7 @@ async function fixture({
   runInNewContext(compiled, {
     exports,
     require(name: string) {
+      if (name === './gitSyncResult') return require('./gitSyncResult')
       if (name === 'vue') return require('vue')
       if (name === 'vue-i18n') return { useI18n: () => ({ t: (key: string) => key }) }
       if (name === 'tdesign-vue-next') return { MessagePlugin: { warning(msg: string) { warnings.push(msg) }, success() {}, error() {} } }
@@ -1496,10 +1497,10 @@ test('Git branch switch requires a fresh preview and explicit consent before sav
     f.vm.gitRunNow = false
     await f.vm.handleDrawerConfirm()
     assert.equal(f.calls.length, 0)
-    await f.vm.previewGitBranch()
+    await f.vm.previewGitSettingsChange()
     await f.vm.handleDrawerConfirm()
     assert.equal(f.calls.length, 1)
-    f.vm.gitBranchConfirmed = true
+    f.vm.gitSettingsConfirmed = true
     await f.vm.handleDrawerConfirm()
     assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
     assert.equal(f.calls[1].args[1].name, 'Renamed')
@@ -1550,8 +1551,8 @@ test('Git scope edit shows impact before saving and starts one reconciliation', 
     f.vm.form.config.settings.snapshot_authorized = true
     await f.vm.handleDrawerConfirm()
     assert.equal(f.calls.length, 0)
-    await f.vm.previewGitBranch()
-    assert.equal(f.vm.gitBranchPreview.counts.added, 2)
+    await f.vm.previewGitSettingsChange()
+    assert.equal(f.vm.gitSettingsPreview.counts.added, 2)
     await f.vm.handleDrawerConfirm()
     assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
   } finally { f.close() }
@@ -1564,11 +1565,11 @@ test('Git scope removal requires confirmation after listing the impacted paths',
     f.vm.gitAutomatic = true
     f.vm.gitInclude = 'docs/'
     f.vm.form.config.settings.snapshot_authorized = true
-    await f.vm.previewGitBranch()
-    f.vm.gitBranchPreview.scope_removed = ['old.md']
+    await f.vm.previewGitSettingsChange()
+    f.vm.gitSettingsPreview.scope_removed = ['old.md']
     await f.vm.handleDrawerConfirm()
     assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings'])
-    f.vm.gitBranchConfirmed = true
+    f.vm.gitSettingsConfirmed = true
     await f.vm.handleDrawerConfirm()
     assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
   } finally { f.close() }
@@ -1581,5 +1582,24 @@ test('Git reauthorization saves explicit consent once without issuing another sy
     f.vm.gitAutomatic = true
     await f.vm.handleDrawerConfirm()
     assert.deepEqual(f.calls.map(c => c.method), ['configureGitSync'])
+  } finally { f.close() }
+})
+
+test('Manual to automatic scope removal requires confirmation after listing the impacted paths', async () => {
+  const f = await fixture({ type: 'git_repo', settings: gitSettings })
+  try {
+    delete f.props.dataSource.config.git_sync
+    f.vm.gitAutomatic = true
+    f.vm.gitInclude = 'docs/'
+    f.vm.form.config.settings.snapshot_authorized = true
+    await f.vm.handleDrawerConfirm()
+    assert.equal(f.calls.length, 0)
+    await f.vm.previewGitSettingsChange()
+    f.vm.gitSettingsPreview.scope_removed = ['old.md']
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings'])
+    f.vm.gitSettingsConfirmed = true
+    await f.vm.handleDrawerConfirm()
+    assert.deepEqual(f.calls.map(c => c.method), ['previewGitSettings', 'configureGitSync'])
   } finally { f.close() }
 })

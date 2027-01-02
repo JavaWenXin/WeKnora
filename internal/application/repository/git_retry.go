@@ -28,6 +28,10 @@ func (r *DataSourceRepository) RetryGitResult(ctx context.Context, scope *types.
 	}
 	var task *types.GitPreviewTask
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		waiting, err := gitShouldWait(tx, scope.DataSourceID, scope.ID)
+		if err != nil {
+			return err
+		}
 		ds, err := lockGitPublication(tx, scope.TenantID, scope.KnowledgeBaseID, scope.DataSourceID)
 		if err != nil {
 			return err
@@ -35,6 +39,9 @@ func (r *DataSourceRepository) RetryGitResult(ctx context.Context, scope *types.
 		_, t, err := gitTaskHeader(tx.Where("p.id=? AND p.tenant_id=? AND p.knowledge_base_id=? AND p.data_source_id=? AND p.user_id=?", scope.ID, ds.TenantID, ds.KnowledgeBaseID, ds.ID, scope.UserID))
 		if errors.Is(err, types.ErrGitPreviewInvalid) {
 			task, err = retryGitDisable(ctx, tx, ds, scope, ordinal, generation)
+			if err == nil && waiting {
+				return deferGitTask(tx, task)
+			}
 			return err
 		}
 		if err != nil {
@@ -51,6 +58,9 @@ func (r *DataSourceRepository) RetryGitResult(ctx context.Context, scope *types.
 			return err
 		}
 		task, err = queueGitRetry(tx, t)
+		if err == nil && waiting {
+			return deferGitTask(tx, task)
+		}
 		return err
 	})
 	return task, err
@@ -577,9 +587,9 @@ func finishGitRetry(tx *gorm.DB, id string, generation int, status string) error
 	st.TaskID = id
 	if count == 0 {
 		st.Retry = nil
-		ds.ErrorMessage = "git_check_failed"
+		ds.ErrorMessage = types.GitCheckFailure
 	} else {
-		ds.ErrorMessage = scheduleGitRetry(&st, time.Now(), types.GitRetry{TaskID: id, Generation: generation, User: p.UserID, Version: p.ConfigVersion})
+		ds.ErrorMessage = scheduleGitRetry(&st, time.Now(), types.GitRetry{TaskID: id, Generation: generation, GitCheckActor: types.GitCheckActor{User: p.UserID}, Version: p.ConfigVersion})
 	}
 	return saveGitCheck(tx, &ds, st)
 }

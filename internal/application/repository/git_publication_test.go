@@ -42,6 +42,10 @@ func publicationTask(t *testing.T, r *DataSourceRepository, source, name string,
 	task, err := r.ConsumeGitPreview(ctx, p, false, func(*types.DataSource, []types.GitBinding, types.GitDocuments) error { return nil }, version == 1)
 	require.NoError(t, err)
 	if version == 1 {
+		// 旧版遗留的并行任务用于验证路径隔离及批量恢复。
+		if task.Status == types.GitTaskWaiting {
+			require.NoError(t, r.db.Model(&types.GitPreviewTask{}).Where("id=?", task.ID).UpdateColumn("status", "queued").Error)
+		}
 		_, started, startErr := r.StartGitTask(ctx, task.ID, "queued", 0)
 		require.NoError(t, startErr)
 		p.ExecutionGeneration = started.Generation

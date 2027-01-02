@@ -81,6 +81,7 @@ func NewDataSourceResponse(ds *types.DataSource) *DataSourceResponse {
 				At    time.Time `json:"at"`
 				Count int       `json:"count"`
 			} `json:"retry,omitempty"`
+			PreviewID    string     `json:"preview_id,omitempty"`
 			CheckedAt    *time.Time `json:"checked_at,omitempty"`
 			Trigger      string     `json:"trigger,omitempty"`
 			AuthorizedBy string     `json:"authorized_by,omitempty"`
