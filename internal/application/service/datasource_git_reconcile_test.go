@@ -394,7 +394,26 @@ func TestGitGuardSurvivesOrdinaryPublication(t *testing.T) {
 	require.Len(t, initial.Results, 40)
 	cache.head = strings.Repeat("2", 40)
 	cache.entries = entries[12:]
-	guarded := reconcile(10)
+	_, pending, err := s.ReconcileGit(ctx, ds.ID)
+	require.NoError(t, err)
+	offline := &recoveryCache{previewCache: cache.previewCache, readErr: gitrepo.ErrTransport}
+	s.gitCache = offline
+	run()
+	state, err := s.GetDataSource(ctx, ds.ID)
+	require.NoError(t, err)
+	var check types.GitCheckState
+	require.NoError(t, json.Unmarshal(state.LastSyncResult, &check))
+	require.NotNil(t, check.Retry)
+	require.Equal(t, pending.ID, check.Retry.TaskID)
+	require.NoError(t, s.CheckGitSchedules(t.Context(), check.Retry.At))
+	require.Len(t, h.queue.takeTasks(types.TypeGitPublication), 1)
+	require.NoError(t, h.db.Exec("UPDATE git_recovery SET lease_until='2000-01-01 00:00:00' WHERE task_id=?", pending.ID).Error)
+	s.dsRepo = repository.NewDataSourceRepository(h.db)
+	require.NoError(t, s.RecoverGitPublications(t.Context()))
+	s.gitCache = cache
+	guarded := finish(pending, 10)
+	require.Equal(t, pending.ID, guarded.ID)
+	require.Equal(t, strings.Repeat("2", 40), guarded.SHA)
 	require.Len(t, guarded.Results, 50)
 	for _, r := range guarded.Results[:12] {
 		require.Equal(t, "approval_required", r.Reason)
@@ -474,6 +493,18 @@ func TestGitGuardSurvivesOrdinaryPublication(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, review.Guarded)
 	require.Equal(t, 10, review.Counts[types.GitPendingDisable])
+	otherTenant := types.WithCaller(ctx, types.Caller{TenantID: ds.TenantID + 1, UserID: "u", Role: types.TenantRoleAdmin})
+	_, err = s.DisableGit(otherTenant, ds.ID, review.ID, paths[2:])
+	require.Error(t, err)
+	_, err = s.DisableGit(ctx, "other-source", review.ID, paths[2:])
+	require.Error(t, err)
+	cache.after = func() {
+		require.NoError(t, h.db.Model(&types.DataSource{}).Where("id=?", ds.ID).UpdateColumn("error_message", repository.GitAuthorizationFailed).Error)
+	}
+	_, err = s.DisableGit(ctx, ds.ID, review.ID, paths[2:])
+	require.Error(t, err, "revoked during approval")
+	cache.after = nil
+	require.NoError(t, h.db.Model(&types.DataSource{}).Where("id=?", ds.ID).UpdateColumn("error_message", "").Error)
 	_, err = s.DisableGit(ctx, ds.ID, review.ID, paths[2:])
 	require.NoError(t, err)
 	run()

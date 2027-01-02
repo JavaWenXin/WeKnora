@@ -26,6 +26,13 @@ type gitDisableItem struct {
 	Reason                        string `json:"-"`
 }
 
+func authorizeGitDisable(ctx context.Context, tx *gorm.DB, ds *types.DataSource, p *types.GitPreview, keyID uint64) error {
+	if err := authorizeGitPolicy(ctx, tx, ds, p); err != nil {
+		return err
+	}
+	return authorizeGitActor(ctx, tx, ds, p, keyID)
+}
+
 func disableDigest(p *types.GitPreview, t *types.GitPreviewTask, items []gitDisableItem) string {
 	data, _ := json.Marshal(items)
 	return gitChangeDigest(gitScopeDigest(p, t), -1, string(data))
@@ -53,7 +60,7 @@ func (r *DataSourceRepository) ConsumeGitDisable(ctx context.Context, p *types.G
 		if err != nil {
 			return err
 		}
-		if err := authorizeGitActor(ctx, tx, ds, p, keyID); err != nil {
+		if err := authorizeGitDisable(ctx, tx, ds, p, keyID); err != nil {
 			return err
 		}
 		current, existing, err := loadGitPreview(tx, p)

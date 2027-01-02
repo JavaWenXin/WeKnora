@@ -139,6 +139,9 @@ func (r *DataSourceRepository) ApplyGitScope(ctx context.Context, original, upda
 		if err != nil {
 			return err
 		}
+		if ds.ErrorMessage == GitAuthorizationFailed && !slices.Contains(fields, "git_reauthorize") {
+			return ErrGitAuthorization
+		}
 		if task != nil || !reflect.DeepEqual(saved, p) || !ds.UpdatedAt.Equal(original.UpdatedAt) || gitrepo.ConfigVersion(updated, utils.GetMaxFileSize()) != p.ConfigVersion || p.UserID != types.CallerFromContext(ctx).UserID || types.AuthorizeTenantAPIKeyKnowledgeBases(ctx, p.KnowledgeBaseID) != nil {
 			return types.ErrGitPreviewInvalid
 		}

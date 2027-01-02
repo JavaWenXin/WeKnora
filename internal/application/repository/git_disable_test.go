@@ -9,6 +9,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestGitDisable(t *testing.T) {
@@ -32,6 +33,16 @@ func TestGitDisable(t *testing.T) {
 			migrate("up")
 			migrate("down")
 			migrate("up")
+			approvalMigration := func(direction string) string {
+				t.Helper()
+				prefix := map[string]string{"sqlite": "sqlite/000066", "postgres": "versioned/000152"}[backend]
+				sql, err := os.ReadFile("../../../migrations/" + prefix + "_git_disable_approval." + direction + ".sql")
+				require.NoError(t, err)
+				return string(sql)
+			}
+			require.NoError(t, a.db.Exec(approvalMigration("up")).Error)
+			require.NoError(t, a.db.Exec("UPDATE git_publications SET disable_approval_pending=true").Error)
+			require.Error(t, a.db.Transaction(func(tx *gorm.DB) error { return tx.Exec(approvalMigration("down")).Error }))
 			if backend == "postgres" {
 				// 模拟升级后进程重启，释放旧表结构对应的 pgx 预编译语句。
 				pool, err := a.db.DB()
@@ -133,6 +144,7 @@ func TestGitDisable(t *testing.T) {
 			bindings, err := a.ReadGitBindings(ctx, 1, "kb", "src")
 			require.NoError(t, err)
 			require.Equal(t, active.ID, bindings[0].DisabledTaskID)
+			require.False(t, bindings[0].DisableApprovalPending)
 			restore := *saved
 			restore.ID = uuid.NewString()
 			restore.Confirmable = true
@@ -166,6 +178,7 @@ func TestGitDisable(t *testing.T) {
 			require.NoError(t, a.db.Table("git_disable_items").Count(&n).Error)
 			require.EqualValues(t, 1, n)
 			require.NoError(t, a.db.Exec("DELETE FROM git_disable_items").Error)
+			require.NoError(t, a.db.Exec(approvalMigration("down")).Error)
 			migrate("down")
 		})
 	}
